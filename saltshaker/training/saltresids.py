@@ -22,12 +22,14 @@ from saltshaker.util.inpynb import in_ipynb
 
 from saltshaker.util.synphot import synphot
 from saltshaker.util import batching
+from saltshaker.util import sharding
 from saltshaker.util.jaxoptions import jaxoptions, sparsejac, wrapjvpmultipleargs
 from saltshaker.training import init_templates
 from saltshaker.training.datamodels import (
     SALTfitcacheSN,
     modeledtraininglightcurve,
     modeledtrainingspectrum,
+    SALTregularizationweights,
 )
 from saltshaker.training import colorlaw
 
@@ -89,6 +91,7 @@ from jax.experimental import sparse
 from jax import lax
 
 from collections import namedtuple
+from types import SimpleNamespace
 from argparse import SUPPRESS
 from itertools import combinations_with_replacement
 
@@ -296,6 +299,9 @@ class SALTResids:
         # ===== Basic initialization =====
         # Store input data and configuration
         self.nstep = 0
+        # The input (uncached) data, kept so another SALTResids can be built
+        # from it, e.g. to retrain on a different shard split
+        self.rawdatadict = datadict
         self.datadict = datadict
         self.kcordict = kcordict
 
@@ -495,10 +501,12 @@ class SALTResids:
         self.kcordict["default"]["Vpbspl"] = pbspl
 
         # ===== Data counting =====
-        self.num_spec = sum([datadict[sn].num_specobs for sn in datadict])
+        # Real data points; zero-padding excluded when datadict already holds
+        # cached (padded) SNe, e.g. when a second SALTResids is built from it
+        self.num_spec = sum([sharding.nspecpoints(datadict[sn]) for sn in datadict])
         self.num_spectra = sum([datadict[sn].num_spec for sn in datadict])
         self.num_lc = sum([datadict[sn].num_lc for sn in datadict])
-        self.num_phot = sum([datadict[sn].num_photobs for sn in datadict])
+        self.num_phot = sum([sharding.nphotpoints(datadict[sn]) for sn in datadict])
 
         starttime = time.time()
 
@@ -600,8 +608,22 @@ class SALTResids:
             + ([self.mhostregularization] if self.host_component else [])
         )
 
+        # Regularization strengths as a traced pytree; see SALTregularizationweights.
+        # These defaults reproduce the configured regulardyad / regulargradientphase /
+        # regulargradientwave and the fixed component ratios above.
+        self.defaultregweights = SALTregularizationweights.fromstrengths(
+            self.regulardyad,
+            self.regulargradientphase,
+            self.regulargradientwave,
+            self.relativeregularizationweights,
+        )
+
+        # ===== Shard assignment =====
+        # Must precede neff and the priors/constraints, which only use training SNe
+        self.setupshards()
+
         if self.regularize:
-            self.updateEffectivePoints()
+            self.updateEffectivePoints(self.trainingsnids)
 
         # ===== Data batching setup =====
         # Group observations by size for efficient JAX vmap operations
@@ -650,6 +672,7 @@ class SALTResids:
         log.info("Calculating cached quantities")
         start = time.time()
 
+        cachedbatches = None
         if bool(self.trainingcachefile) and path.exists(self.trainingcachefile):
             log.info(
                 f"Loading precomputed quantities from file {self.trainingcachefile}"
@@ -658,22 +681,24 @@ class SALTResids:
                 cachedfile = pickle.load(file)
 
             self.datadict = cachedfile["datadict"]
-            self.batchedphotdata = cachedfile["batchedphotdata"]
-            self.batchedspecdata = cachedfile["batchedspecdata"]
-            self.allphotdata = sum(
-                [[x.photdata[lc] for lc in x.photdata] for x in self.datadict.values()],
-                [],
-            )
-            self.allspecdata = sum(
-                [
-                    [x.specdata[key] for key in x.specdata]
-                    for x in self.datadict.values()
-                ],
-                [],
-            )
-
+            # Batches are only reusable if they were made with the same shard
+            # assignment; files written before sharding hold one global batch
+            # list, valid for an unsharded run.
+            if cachedfile.get("shardassignment", None) == self.shardassignment:
+                cachedbatches = (
+                    cachedfile["shardbatchedphotdata"],
+                    cachedfile["shardbatchedspecdata"],
+                )
+            elif "shardassignment" not in cachedfile and self.nshards <= 1:
+                cachedbatches = (
+                    {0: cachedfile["batchedphotdata"]},
+                    {0: cachedfile["batchedspecdata"]},
+                )
+            else:
+                log.info(
+                    "Shard assignment differs from the cached one; rebatching data"
+                )
         else:
-
             log.info("Precomputing filters")
             iterable = list(self.datadict.items())
             # Shuffle it so that tqdm's estimates are hopefully more accurate
@@ -690,34 +715,52 @@ class SALTResids:
                 )
                 for snid, sn in iterable
             }
+
+        self.allphotdata = sum(
+            [[x.photdata[lc] for lc in x.photdata] for x in self.datadict.values()],
+            [],
+        )
+        self.allspecdata = sum(
+            [[x.specdata[key] for key in x.specdata] for x in self.datadict.values()],
+            [],
+        )
+
+        # Observations (with their SNID) of each shard, in datadict order.
+        # Padded sizes were fixed globally above, so batching each shard
+        # separately reproduces the same padded arrays in smaller buckets.
+        def shardobservations(attr):
+            return {
+                shard: [
+                    (snid, obs)
+                    for snid, sn in self.datadict.items()
+                    if self.shardassignment[snid] == shard
+                    for obs in getattr(sn, attr).values()
+                ]
+                for shard in self.shards
+            }
+
+        self.shardphotobs = shardobservations("photdata")
+        self.shardspecobs = shardobservations("specdata")
+
+        if cachedbatches is None:
             log.info("Batching data")
-            self.allphotdata = sum(
-                [[x.photdata[lc] for lc in x.photdata] for x in self.datadict.values()],
-                [],
-            )
-            self.allspecdata = sum(
-                [
-                    [x.specdata[key] for key in x.specdata]
-                    for x in self.datadict.values()
-                ],
-                [],
-            )
+            cache_to_disk = getattr(self, "cache_batches_to_disk", False)
 
-            cache_to_disk = getattr(self, 'cache_batches_to_disk', False)
+            def batchshards(observations, prefix):
+                return {
+                    shard: list(
+                        batching.batchdatabysize(
+                            [obs for snid, obs in observations[shard]],
+                            self.outputdir,
+                            prefix=prefix if self.nshards <= 1 else f"{prefix}_shard{shard}",
+                            cache_to_disk=cache_to_disk,
+                        )
+                    )
+                    for shard in self.shards
+                }
 
-            self.batchedphotdata = list(
-                batching.batchdatabysize(
-                    self.allphotdata, self.outputdir, prefix="phot",
-                    cache_to_disk=cache_to_disk,
-                )
-            )
-
-            self.batchedspecdata = list(
-                batching.batchdatabysize(
-                    self.allspecdata, self.outputdir, prefix="spec",
-                    cache_to_disk=cache_to_disk,
-                )
-            )
+            self.shardbatchedphotdata = batchshards(self.shardphotobs, "phot")
+            self.shardbatchedspecdata = batchshards(self.shardspecobs, "spec")
 
             if self.trainingcachefile:
                 log.info(
@@ -727,83 +770,60 @@ class SALTResids:
                     pickle.dump(
                         {
                             "datadict": self.datadict,
-                            "batchedphotdata": self.batchedphotdata,
-                            "batchedspecdata": self.batchedspecdata,
+                            "shardassignment": self.shardassignment,
+                            "shardbatchedphotdata": self.shardbatchedphotdata,
+                            "shardbatchedspecdata": self.shardbatchedspecdata,
+                            # Global lists kept for readers of the old format
+                            "batchedphotdata": sum(
+                                (self.shardbatchedphotdata[s] for s in self.shards), []
+                            ),
+                            "batchedspecdata": sum(
+                                (self.shardbatchedspecdata[s] for s in self.shards), []
+                            ),
                         },
                         file,
                     )
+        else:
+            self.shardbatchedphotdata, self.shardbatchedspecdata = cachedbatches
+
+        # SNID of every entry of each batch, in the same order batchdatabysize
+        # stacks them (grouped by padded length, insertion order preserved)
+        def batchsnids(observations):
+            grouped = {}
+            for snid, obs in observations:
+                grouped.setdefault(len(obs), []).append(snid)
+            return [np.array(x) for x in grouped.values()]
+
+        self.shardbatchphotsnids = {
+            s: batchsnids(self.shardphotobs[s]) for s in self.shards
+        }
+        self.shardbatchspecsnids = {
+            s: batchsnids(self.shardspecobs[s]) for s in self.shards
+        }
+
+        # The unsharded (shard=None) view is the concatenation of every
+        # shard's batches; with a single shard it is identical to the
+        # pre-sharding global batching.
+        self.batchedphotdata = sum(
+            (self.shardbatchedphotdata[s] for s in self.shards), []
+        )
+        self.batchedspecdata = sum(
+            (self.shardbatchedspecdata[s] for s in self.shards), []
+        )
 
         # ===== Construct batched residual/likelihood functions =====
         # These wrap the per-observation methods to operate on batched data with vmap
         log.info("Constructing batched methods")
-
-        self.batchedphotresiduals = batching.batchedmodelfunctions(
-            lambda *args, **kwargs: modeledtraininglightcurve.modelresidual(
-                *args, **kwargs
-            )["residuals"],
-            self.batchedphotdata,
-            modeledtraininglightcurve,
-            flatten=True,
-        )
-
-        self.batchedphotlikelihood = batching.batchedmodelfunctions(
-            lambda *args, **kwargs: modeledtraininglightcurve.modelloglikelihood(
-                *args, **kwargs
-            ),
-            self.batchedphotdata,
-            modeledtraininglightcurve,
-            sum=True,
-        )
-
-        self.batchedphotvariances = jax.jit(
-            batching.batchedmodelfunctions(
-                modeledtraininglightcurve.modelfluxvariance,
-                self.batchedphotdata,
-                modeledtraininglightcurve,
-            )
-        )
-
-        self.batchedphotfluxes = jax.jit(
-            batching.batchedmodelfunctions(
-                modeledtraininglightcurve.modelflux,
-                self.batchedphotdata,
-                modeledtraininglightcurve,
-            )
-        )
-
-        self.batchedspecresiduals = batching.batchedmodelfunctions(
-            lambda *args, **kwargs: modeledtrainingspectrum.modelresidual(
-                *args, **kwargs
-            )["residuals"],
-            self.batchedspecdata,
-            modeledtrainingspectrum,
-            flatten=True,
-        )
-
-        self.batchedspeclikelihood = batching.batchedmodelfunctions(
-            lambda *args, **kwargs: modeledtrainingspectrum.modelloglikelihood(
-                *args, **kwargs
-            ),
-            self.batchedspecdata,
-            modeledtrainingspectrum,
-            sum=True,
-        )
-
-        self.batchedspecvariances = jax.jit(
-            batching.batchedmodelfunctions(
-                modeledtrainingspectrum.modelfluxvariance,
-                self.batchedspecdata,
-                modeledtrainingspectrum,
-            )
-        )
-
-        self.batchedspecfluxes = jax.jit(
-            batching.batchedmodelfunctions(
-                modeledtrainingspectrum.modelflux,
-                self.batchedspecdata,
-                modeledtrainingspectrum,
-            )
-        )
+        self.__shardfunctions__ = {}
+        functions = self.getshardfunctions(None)
+        self.batchedphotresiduals = functions.photresiduals
+        self.batchedphotlikelihood = functions.photlikelihood
+        self.batchedphotvariances = functions.photvariances
+        self.batchedphotfluxes = functions.photfluxes
+        self.batchedspecresiduals = functions.specresiduals
+        self.batchedspeclikelihood = functions.speclikelihood
+        self.batchedspecvariances = functions.specvariances
+        self.batchedspecfluxes = functions.specfluxes
 
         self.priors = SALTPriors(self)
         self.constraints = SALTconstraints(self)
@@ -812,6 +832,266 @@ class SALTResids:
             "Time required to calculate cached quantities {:.1f}s".format(
                 time.time() - start
             )
+        )
+
+    # ===== Sharding =====
+
+    def setupshards(self):
+        """
+        Assign SNe to fixed shards and build the index sets that depend on it.
+
+        Sets
+        ----
+        nshards, shards, trainingshards, validationshards : shard layout
+        shardassignment : dict SNID -> shard
+        trainingsnids, validationsnids : frozensets of SNIDs
+        shardsnparams : dict shard -> boolean mask over parameters of the
+            per-SN parameters (x0, x1.., c.., xhost, spectral recalibration)
+            belonging to that shard's SNe
+        isnparams : mask of all per-SN parameters
+        imodelonly : model-only parameters (iModelParam without per-SN ones)
+        shardnpoints : dict shard -> number of data points
+        ix1_pop, ic_pop, icoordinates_pop, ixhost_pop : per-SN index arrays
+            restricted to training SNe, used for population priors/constraints
+        """
+        self.nshards = max(int(getattr(self, "nshards", 1) or 1), 1)
+        self.nvalidationshards = int(getattr(self, "nvalidationshards", 0) or 0)
+        if self.nshards <= 1:
+            self.nvalidationshards = 0
+        self.regtuningsplitseed = int(getattr(self, "regtuningsplitseed", 0) or 0)
+        self.shardstrata = sharding.parsestrata(
+            getattr(self, "shardstrata", "survey,specrichness")
+        )
+
+        self.shardassignment = sharding.assignshards(
+            self.datadict,
+            self.nshards,
+            self.nvalidationshards,
+            seed=self.regtuningsplitseed,
+            strata=self.shardstrata,
+        )
+        self.shards = tuple(range(self.nshards))
+        self.validationshards = sharding.validationshardids(
+            self.nshards, self.nvalidationshards
+        )
+        self.trainingshards = sharding.trainingshardids(
+            self.nshards, self.nvalidationshards
+        )
+        self.trainingsnids = frozenset(
+            snid for snid, s in self.shardassignment.items() if s in self.trainingshards
+        )
+        self.validationsnids = frozenset(
+            snid for snid, s in self.shardassignment.items() if s in self.validationshards
+        )
+        self.shardnpoints = {
+            shard: sum(
+                sharding.datavolume(self.datadict[snid])
+                for snid, s in self.shardassignment.items()
+                if s == shard
+            )
+            for shard in self.shards
+        }
+        self.ntrainingpoints = sum(self.shardnpoints[s] for s in self.trainingshards)
+        # Unpadded observation counts per shard (from the raw data, before the
+        # cached, zero-padded objects replace them)
+        self.shardnumphot = {
+            shard: sum(sharding.nphotpoints(self.datadict[snid])
+                       for snid, s in self.shardassignment.items() if s == shard)
+            for shard in self.shards
+        }
+        self.shardnumspec = {
+            shard: sum(sharding.nspecpoints(self.datadict[snid])
+                       for snid, s in self.shardassignment.items() if s == shard)
+            for shard in self.shards
+        }
+
+        # Per-SN parameters of each shard, found by exact parameter name
+        nameindices = {}
+        for i, name in enumerate(self.parlist):
+            nameindices.setdefault(name, []).append(i)
+
+        def snparamindices(snid):
+            sn = self.datadict[snid]
+            names = (
+                [f"x{i}_{snid}" for i in range(self.n_components)]
+                + [f"c{i}_{snid}" for i in range(len(self.n_colorpars))]
+                + [f"xhost_{snid}"]
+            )
+            for k in sn.specdata.keys():
+                names += [f"specx0_{snid}_{k}", f"specrecal_{snid}_{k}"]
+            return sum((nameindices.get(name, []) for name in names), [])
+
+        self.snparamindices = {snid: np.array(snparamindices(snid), dtype=int)
+                               for snid in self.datadict}
+        self.shardsnparams = {}
+        for shard in self.shards:
+            mask = np.zeros(self.npar, dtype=bool)
+            for snid, s in self.shardassignment.items():
+                if s == shard:
+                    mask[self.snparamindices[snid]] = True
+            self.shardsnparams[shard] = mask
+        self.isnparams = reduce(np.logical_or, self.shardsnparams.values())
+        self.imodelonly = self.iModelParam & ~self.isnparams
+
+        # Columns of the per-SN index arrays (ix1, ic, icoordinates, ixhost)
+        # are in parameter-list order; find the SN of each column by name.
+        colsnids = np.array([self.parlist[i][len("x1_"):] for i in self.ix1])
+        self.itrainingsncolumns = np.array(
+            [snid in self.trainingsnids for snid in colsnids], dtype=bool
+        )
+        cols = self.itrainingsncolumns
+        self.ix1_pop = self.ix1[cols]
+        self.ic_pop = self.ic[:, cols]
+        self.icoordinates_pop = (
+            self.icoordinates[:, cols] if self.icoordinates.size else self.icoordinates
+        )
+        self.ixhost_pop = self.ixhost[cols] if self.ixhost.size else self.ixhost
+
+        if self.nshards > 1:
+            log.info(
+                f"Divided {len(self.datadict)} SNe into {self.nshards} shards "
+                f"({len(self.validationshards)} validation) using strata {self.shardstrata}"
+            )
+
+    def normalizeshard(self, shard):
+        """Canonical, hashable form of a shard selector: None, int or sorted tuple."""
+        if shard is None:
+            return None
+        if isinstance(shard, (int, np.integer)):
+            shard = int(shard)
+            if shard not in self.shards:
+                raise ValueError(f"Unknown shard {shard}")
+            return shard
+        shard = tuple(sorted(set(int(x) for x in shard)))
+        if len(shard) == 1:
+            return shard[0]
+        if shard == self.shards:
+            return None
+        for x in shard:
+            if x not in self.shards:
+                raise ValueError(f"Unknown shard {x}")
+        return shard
+
+    def shardlist(self, shard):
+        """Shard ids covered by a shard selector."""
+        shard = self.normalizeshard(shard)
+        if shard is None:
+            return self.shards
+        if isinstance(shard, int):
+            return (shard,)
+        return shard
+
+    def shardsnids(self, shard):
+        shards = self.shardlist(shard)
+        return [snid for snid, s in self.shardassignment.items() if s in shards]
+
+    def shardbatches(self, shard):
+        """Batched photometric and spectroscopic data for a shard selector."""
+        shards = self.shardlist(shard)
+        return (
+            sum((self.shardbatchedphotdata[s] for s in shards), []),
+            sum((self.shardbatchedspecdata[s] for s in shards), []),
+        )
+
+    def shardbatchsnids(self, shard):
+        """SNIDs aligned with each entry of :meth:`shardbatches`."""
+        shards = self.shardlist(shard)
+        return (
+            sum((self.shardbatchphotsnids[s] for s in shards), []),
+            sum((self.shardbatchspecsnids[s] for s in shards), []),
+        )
+
+    def getshardfunctions(self, shard):
+        """
+        Batched (vmapped) residual / likelihood / variance / flux functions
+        over the data of a shard selector, built once per selector.
+        """
+        shard = self.normalizeshard(shard)
+        if shard in self.__shardfunctions__:
+            return self.__shardfunctions__[shard]
+        photbatches, specbatches = self.shardbatches(shard)
+        lc, sp = modeledtraininglightcurve, modeledtrainingspectrum
+
+        functions = SimpleNamespace(
+            photresiduals=batching.batchedmodelfunctions(
+                lambda *args, **kwargs: lc.modelresidual(*args, **kwargs)["residuals"],
+                photbatches, lc, flatten=True,
+            ),
+            photlikelihood=batching.batchedmodelfunctions(
+                lambda *args, **kwargs: lc.modelloglikelihood(*args, **kwargs),
+                photbatches, lc, sum=True,
+            ),
+            photvariances=jax.jit(
+                batching.batchedmodelfunctions(lc.modelfluxvariance, photbatches, lc)
+            ),
+            photfluxes=jax.jit(
+                batching.batchedmodelfunctions(lc.modelflux, photbatches, lc)
+            ),
+            # Per-observation log-likelihoods and (lognorm, whitened residuals),
+            # for validation metrics
+            photloglikebyobs=jax.jit(
+                batching.batchedmodelfunctions(lc.modelloglikelihood, photbatches, lc)
+            ),
+            photresidualsbyobs=jax.jit(
+                batching.batchedmodelfunctions(
+                    lambda *args, **kwargs: (
+                        lambda r: (r["lognorm"], r["residuals"])
+                    )(lc.modelresidual(*args, **kwargs)),
+                    photbatches, lc,
+                )
+            ),
+            specresiduals=batching.batchedmodelfunctions(
+                lambda *args, **kwargs: sp.modelresidual(*args, **kwargs)["residuals"],
+                specbatches, sp, flatten=True,
+            ),
+            speclikelihood=batching.batchedmodelfunctions(
+                lambda *args, **kwargs: sp.modelloglikelihood(*args, **kwargs),
+                specbatches, sp, sum=True,
+            ),
+            specvariances=jax.jit(
+                batching.batchedmodelfunctions(sp.modelfluxvariance, specbatches, sp)
+            ),
+            specfluxes=jax.jit(
+                batching.batchedmodelfunctions(sp.modelflux, specbatches, sp)
+            ),
+            specloglikebyobs=jax.jit(
+                batching.batchedmodelfunctions(sp.modelloglikelihood, specbatches, sp)
+            ),
+            specresidualsbyobs=jax.jit(
+                batching.batchedmodelfunctions(
+                    lambda *args, **kwargs: (
+                        lambda r: (r["lognorm"], r["residuals"])
+                    )(sp.modelresidual(*args, **kwargs)),
+                    specbatches, sp,
+                )
+            ),
+        )
+        self.__shardfunctions__[shard] = functions
+        return functions
+
+    def shardreport(self):
+        """Per-shard summary rows (see :func:`saltshaker.util.sharding.shardreport`)."""
+        neffbyshard = None
+        regions = None
+        if self.regularize and len(self.shards) > 1:
+            neffbyshard = {
+                s: self.rawEffectivePoints(self.shardsnids(s)) for s in self.shards
+            }
+            P, W = np.meshgrid(
+                self.phaseRegularizationPoints, self.waveRegularizationPoints, indexing="ij"
+            )
+            regions = [
+                ("UV", W < 3500),
+                ("early", P < -10),
+                ("late", P > 30),
+                ("core", (W >= 3500) & (P >= -10) & (P <= 30)),
+            ]
+        return sharding.shardreport(
+            self.datadict,
+            self.shardassignment,
+            self.validationshards,
+            neffbyshard=neffbyshard,
+            neffregions=regions,
         )
 
     @classmethod
@@ -1426,13 +1706,20 @@ class SALTResids:
         self.iModelParam[self.iclscat] = False
         self.iModelParam[self.isurverrfloor] = False
 
+    def _resolveregweights(self, regweights):
+        return self.defaultregweights if regweights is None else regweights
+
+    def _regularizationresidlist(self, guess, neff, regweights):
+        """Weighted regularization residual vectors, one per term (dyad, phase, wave)."""
+        return self.regularizationresids(guess, neff, self._resolveregweights(regweights))
+
     @partial(
         jaxoptions,
         static_argnums=[0, 3, 4, 5, 6],
         static_argnames=[
             "dopriors",
             "dospecresids",
-            "usesns",
+            "shard",
             "suppressregularization",
         ],
         diff_argnum=1,
@@ -1444,8 +1731,10 @@ class SALTResids:
         uncertainties,
         dopriors=True,
         dospecresids=True,
-        usesns=None,
+        shard=None,
         suppressregularization=False,
+        regweights=None,
+        datascale=1.0,
     ):
         """
         Compute residual vector for least-squares optimization.
@@ -1455,34 +1744,41 @@ class SALTResids:
         guess : ndarray
             Current parameter values.
         uncertainties : ndarray
-            Parameter uncertainties (for scaling).
+            Cached variances for the same shard (from
+            ``calculatecachedvals(..., shard=shard)``).
         dopriors : bool, optional
             Include prior terms in residuals. Default is True.
         dospecresids : bool, optional
             Include spectroscopic residuals. Default is True.
-        usesns : list, optional
-            Subset of SNIDs to include. If None, use all.
+        shard : None, int or tuple of int, optional (static)
+            Restrict the data residuals to these shards. None means all data.
+            Priors and regularization are data-free and always evaluated in full.
         suppressregularization : bool, optional
-            If True, skip regularization terms. Default is False.
+            If True, use the suppressed neff for the regularization terms.
+        regweights : SALTregularizationweights, optional (traced)
+            Regularization strengths; default from the configuration.
+        datascale : float, optional (traced)
+            Multiplies the data chi^2 (residuals by its square root), e.g. to
+            scale one shard's loss to the full training sample.
 
         Returns
         -------
         ndarray
             Concatenated residual vector.
         """
-        """
-        """
+        functions = self.getshardfunctions(shard)
         residuals = []
-        if not (usesns is None):
-            raise NotImplementedError("Have not implemented a restricted set of sne")
         lcuncertainties, specuncertainties = uncertainties
+        rootscale = jnp.sqrt(datascale)
         residuals += [
-            self.batchedphotresiduals(guess, lcuncertainties, fixuncertainties=True)
+            rootscale
+            * functions.photresiduals(guess, lcuncertainties, fixuncertainties=True)
         ]
 
         if dospecresids:
             residuals += [
-                self.batchedspecresiduals(
+                rootscale
+                * functions.specresiduals(
                     guess, specuncertainties, fixuncertainties=True
                 )
             ]
@@ -1490,29 +1786,13 @@ class SALTResids:
         if dopriors:
             residuals += [self.priors.priorresids(guess)]
             if self.regularize:
-                if suppressregularization:
-                    residuals += [
-                        func(guess, self.suppressedneff)
-                        for func in [
-                            self.dyadicRegularization,
-                            self.phaseGradientRegularization,
-                            self.waveGradientRegularization,
-                        ]
-                    ]
-                else:
-                    residuals += [
-                        func(guess, self.neff)
-                        for func in [
-                            self.dyadicRegularization,
-                            self.phaseGradientRegularization,
-                            self.waveGradientRegularization,
-                        ]
-                    ]
+                neff = self.suppressedneff if suppressregularization else self.neff
+                residuals += self._regularizationresidlist(guess, neff, regweights)
 
         return jnp.concatenate(residuals)
 
     def lsqwrap_sources(
-        self, guess, uncertainties, dopriors=True, dospecresids=True, usesns=None
+        self, guess, uncertainties, dopriors=True, dospecresids=True, shard=None
     ):
         """
         Get labels identifying the source of each residual element.
@@ -1531,50 +1811,58 @@ class SALTResids:
             Include prior residual labels. Default is True.
         dospecresids : bool, optional
             Include spectroscopic residual labels. Default is True.
-        usesns : list, optional
-            Subset of SNIDs (not implemented).
+        shard : None, int or tuple of int, optional
+            Shard selector, as in lsqwrap.
 
         Returns
         -------
         list of str
             Labels for each residual element.
         """
+        functions = self.getshardfunctions(shard)
         numresids = lambda func: jax.eval_shape(func, guess).shape[0]
-        numresids_reg = lambda func: jax.eval_shape(func, guess, self.neff).shape[0]
 
         sources = []
         sources += ["phot"] * numresids(
-            lambda x: self.batchedphotresiduals(
+            lambda x: functions.photresiduals(
                 x, uncertainties[0], fixuncertainties=True
             )
         )
         if dospecresids:
             sources += [f"spec"] * numresids(
-                lambda x: self.batchedspecresiduals(
+                lambda x: functions.specresiduals(
                     x, uncertainties[1], fixuncertainties=True
                 )
             )
 
         if dopriors:
             sources += [f"priors"] * numresids(self.priors.priorresids)
-            for label, func in [
-                ("reg_dyad", self.dyadicRegularization),
-                ("reg_phase", self.phaseGradientRegularization),
-                ("reg_wave", self.waveGradientRegularization),
-            ]:
-                sources += [label] * numresids_reg(func)
+            if self.regularize:
+                shapes = jax.eval_shape(
+                    lambda x: self._regularizationresidlist(x, self.neff, None), guess
+                )
+                for label, shape in zip(["reg_dyad", "reg_phase", "reg_wave"], shapes):
+                    sources += [label] * shape.shape[0]
         return sources
 
-    def getChi2Contributions(self, X, **kwargs):
-        uncertainties = self.calculatecachedvals(X, target="variances")
-        residuals = self.lsqwrap(X, uncertainties, **kwargs)
-        sourceskwargs = {key: val for key, val in kwargs.items() if not (key == "jit")}
-        sources = self.lsqwrap_sources(X, uncertainties, **sourceskwargs)
+    def getChi2Contributions(self, X, shard=None, regweights=None, **kwargs):
+        uncertainties = self.calculatecachedvals(X, target="variances", shard=shard)
+        residuals = self.lsqwrap(
+            X, uncertainties, shard=shard, regweights=regweights, **kwargs
+        )
+        sourceskwargs = {
+            key: val
+            for key, val in kwargs.items()
+            if key in ("dopriors", "dospecresids")
+        }
+        sources = self.lsqwrap_sources(X, uncertainties, shard=shard, **sourceskwargs)
         sources = np.array(sources)
-        # sources=np.array([x.split('_')[0] for x in  sources])
         assert np.isin(
             sources, ["reg_dyad", "reg_phase", "reg_wave", "phot", "spec", "priors"]
         ).all()
+        shards = self.shardlist(shard)
+        num_phot = sum(self.shardnumphot[s] for s in shards)
+        num_spec = sum(self.shardnumspec[s] for s in shards)
 
         def loop():
             for name, abbrev in [
@@ -1588,9 +1876,9 @@ class SALTResids:
                 x = residuals[sources == abbrev]
                 # Number of data points shouldn't include the padding
                 if abbrev == "phot":
-                    ndof = self.num_phot
+                    ndof = num_phot
                 elif abbrev == "spec":
-                    ndof = self.num_spec
+                    ndof = num_spec
                 else:
                     ndof = x.size
                 yield (name, (x**2).sum(), ndof)
@@ -1605,8 +1893,9 @@ class SALTResids:
             "fixuncertainties",
             "dopriors",
             "dospec",
-            "usesns",
+            "shard",
             "usesecondary",
+            "doregularization",
         ],
         diff_argnum=1,
         jitdefault=True,
@@ -1647,7 +1936,8 @@ class SALTResids:
             "fixuncertainties",
             "dopriors",
             "dospec",
-            "usesns",
+            "shard",
+            "doregularization",
         ],
         diff_argnum=1,
         jitdefault=True,
@@ -1660,7 +1950,10 @@ class SALTResids:
         fixfluxes=False,
         dopriors=True,
         dospec=True,
-        usesns=None,
+        shard=None,
+        regweights=None,
+        datascale=1.0,
+        doregularization=True,
     ):
         """
         Compute negative log-likelihood for maximum likelihood fitting.
@@ -1674,7 +1967,7 @@ class SALTResids:
         guess : ndarray
             Current parameter values.
         cachedresults : tuple or None
-            Precomputed flux or variance values.
+            Precomputed flux or variance values (for the same shard).
         fixuncertainties : bool
             If True, use cached uncertainties.
         fixfluxes : bool
@@ -1683,49 +1976,54 @@ class SALTResids:
             If True, include prior and regularization terms.
         dospec : bool
             If True, include spectroscopic likelihood.
-        usesns : list or None
-            Restrict to specific supernovae (not yet implemented).
+        shard : None, int or tuple of int (static)
+            Restrict the data likelihood to these shards; None means all data.
+            Priors and regularization are data-free and evaluated in full.
+        regweights : SALTregularizationweights, optional (traced)
+            Regularization strengths; default from the configuration.
+        datascale : float (traced)
+            Multiplies the data log-likelihood.
+        doregularization : bool (static)
+            If False, leave out regularization even when dopriors is True.
 
         Returns
         -------
         float
-            Negative log-likelihood.
+            Log-likelihood.
         """
 
         if cachedresults is None:
             cachedresults = None, None
-        if not (usesns is None):
-            raise NotImplementedError("Have not implemented a restricted set of sne")
+        functions = self.getshardfunctions(shard)
 
-        loglike = self.batchedphotlikelihood(
+        loglike = functions.photlikelihood(
             guess, cachedresults[0], fixuncertainties, fixfluxes
         )
 
         if dospec:
 
-            loglike += self.batchedspeclikelihood(
+            loglike += functions.speclikelihood(
                 guess, cachedresults[1], fixuncertainties, fixfluxes
             )
+        loglike = loglike * datascale
 
         if dopriors:
             loglike += self.priors.priorloglike(guess)
 
-            if self.regularize:
+            if self.regularize and doregularization:
                 loglike += sum(
                     [
-                        -(func(guess, self.neff) ** 2).sum() / 2.0
-                        for func in [
-                            self.dyadicRegularization,
-                            self.phaseGradientRegularization,
-                            self.waveGradientRegularization,
-                        ]
+                        -(resids**2).sum() / 2.0
+                        for resids in self._regularizationresidlist(
+                            guess, self.neff, regweights
+                        )
                     ]
                 )
         return loglike
 
-    def calculatecachedvals(self, x, target=None):
+    def calculatecachedvals(self, x, target=None, shard=None):
         """
-        Compute cached flux or variance values for all data.
+        Compute cached flux or variance values for the data of a shard.
 
         Pre-computes model predictions that can be reused during optimization
         when only a subset of parameters are being varied.
@@ -1736,16 +2034,132 @@ class SALTResids:
             Current parameter values.
         target : {'fluxes', 'variances'}, optional
             Which quantities to compute.
+        shard : None, int or tuple of int, optional
+            Shard selector; None means all data.
 
         Returns
         -------
         list
             [photometric_values, spectroscopic_values] for requested target.
         """
+        functions = self.getshardfunctions(shard)
         if target == "fluxes":
-            return [self.batchedphotfluxes(x), self.batchedspecfluxes(x)]
+            return [functions.photfluxes(x), functions.specfluxes(x)]
         if target == "variances":
-            return [self.batchedphotvariances(x), self.batchedspecvariances(x)]
+            return [functions.photvariances(x), functions.specvariances(x)]
+
+    __validationmetrics__ = ("nll", "studentt", "medianpull")
+
+    def validationloss(
+        self, X, shard=None, metric="nll", profiler=None, studenttdof=4.0, dospec=None
+    ):
+        """
+        Predictive score of the model on held-out SNe.
+
+        The model is held fixed; the SN parameters of the scored SNe should
+        already be profiled (pass ``profiler`` to do it here, e.g.
+        ``shardedrprop.profilesnparameters``).
+
+        Parameters
+        ----------
+        X : ndarray
+            Parameter vector (unconstrained, as used by the optimizers).
+        shard : None, int or tuple of int
+            Shards to score; default the validation shards.
+        metric : {'nll', 'studentt', 'medianpull'}
+            ``nll``: Gaussian negative log-likelihood with the current (frozen)
+            error model, the same per-observation likelihood as maxlikefit.
+            ``studentt``: per-point Student-t replacement of the Gaussian
+            kernel on the whitened residuals (same normalization term), dof
+            ``studenttdof``; down-weights outliers.
+            ``medianpull``: median absolute whitened residual (robust; not
+            differentiable).
+        profiler : callable(X, shard) -> X, optional
+            Fits the scored SNe's parameters with the model fixed.
+        dospec : bool, optional
+            Include spectra; default ``self.dospec``.
+
+        Returns
+        -------
+        loss : float
+        breakdown : dict
+            ``total``, ``phot``, ``spec``, ``survey_<name>`` (each the metric on
+            that subset), ``nsn``, ``nphot``, ``nspec``, ``metric``.
+        X : ndarray
+            The (possibly profiled) parameter vector.
+        """
+        if metric not in self.__validationmetrics__:
+            raise ValueError(
+                f"Unknown validation metric {metric}; options are {self.__validationmetrics__}"
+            )
+        if shard is None:
+            shard = self.validationshards
+            if len(shard) == 0:
+                raise ValueError("No validation shards are defined (nvalidationshards=0)")
+        dospec = self.dospec if dospec is None else dospec
+        if profiler is not None:
+            X = profiler(X, shard)
+        X = jnp.asarray(X)
+        Xc = self.constraints.transformtoconstrainedparams(X, True)
+        functions = self.getshardfunctions(shard)
+        photbatches, specbatches = self.shardbatches(shard)
+        photsnids, specsnids = self.shardbatchsnids(shard)
+        ipadslot = {
+            "phot": modeledtraininglightcurve.__slots__.index("ipad"),
+            "spec": modeledtrainingspectrum.__slots__.index("ipad"),
+        }
+
+        # Per-observation scores (summable metrics) or per-point |pulls|
+        parts = [("phot", photbatches, photsnids, functions.photloglikebyobs,
+                  functions.photresidualsbyobs)]
+        if dospec:
+            parts += [("spec", specbatches, specsnids, functions.specloglikebyobs,
+                       functions.specresidualsbyobs)]
+
+        records = []  # (part, survey, value or array of |pulls|)
+        for part, batches, snids, loglikefun, residfun in parts:
+            if len(batches) == 0:
+                continue
+            if metric == "nll":
+                values = [np.asarray(v) for v in loglikefun(Xc)]
+                for batchvals, batchsnids in zip(values, snids):
+                    for val, snid in zip(batchvals, batchsnids):
+                        records.append((part, self.datadict[snid].survey, -float(val)))
+            else:
+                results = residfun(Xc)
+                for (lognorm, resids), batch, batchsnids in zip(results, batches, snids):
+                    lognorm, resids = np.asarray(lognorm), np.asarray(resids)
+                    ipad = np.asarray(batch[ipadslot[part]]).astype(bool)
+                    resids = resids.reshape(ipad.shape)
+                    for i, snid in enumerate(batchsnids):
+                        r = resids[i][~ipad[i]]
+                        survey = self.datadict[snid].survey
+                        if metric == "studentt":
+                            nu = studenttdof
+                            val = -(lognorm[i] - ((nu + 1) / 2 * np.log1p(r**2 / nu)).sum())
+                            records.append((part, survey, float(val)))
+                        else:
+                            records.append((part, survey, np.abs(r)))
+
+        def aggregate(selected):
+            if metric == "medianpull":
+                pulls = [x for x in selected]
+                return float(np.median(np.concatenate(pulls))) if pulls else np.nan
+            return float(np.sum(selected)) if len(selected) else 0.0
+
+        breakdown = {"metric": metric}
+        breakdown["total"] = aggregate([v for _, _, v in records])
+        for part in ("phot", "spec"):
+            breakdown[part] = aggregate([v for p, _, v in records if p == part])
+        for survey in sorted(set(sv for _, sv, _ in records)):
+            breakdown[f"survey_{survey}"] = aggregate(
+                [v for _, sv, v in records if sv == survey]
+            )
+        snids = self.shardsnids(shard)
+        breakdown["nsn"] = len(snids)
+        breakdown["nphot"] = int(sum(self.shardnumphot[s] for s in self.shardlist(shard)))
+        breakdown["nspec"] = int(sum(self.shardnumspec[s] for s in self.shardlist(shard)))
+        return breakdown["total"], breakdown, X
 
     def bestfitsinglebandnormalizationsforSN(self, x, sn):
         """
@@ -2219,28 +2633,31 @@ class SALTResids:
             ]
         return components
 
-    def updateEffectivePoints(self):
+    def rawEffectivePoints(self, snids=None):
         """
-        Updates the "effective number of points" constraining a given bin in
-        phase/wavelength space.
+        Smoothed "effective number of points" from the spectra of the given SNe,
+        on the (phase, wave) regularization grid, before the neffmax/nefffloor
+        treatment.
 
         Parameters
         ----------
-
-        x : array
-            SALT model parameters
-
+        snids : iterable of str, optional
+            SNe whose spectra contribute; default all SNe.
         """
-        # Clean out array
-        self.neffRaw = np.zeros(
+        neffRaw = np.zeros(
             (self.phaseRegularizationPoints.size, self.waveRegularizationPoints.size)
         )
-
-        for snid, sn in self.datadict.items():
+        # Iterate in datadict order so the accumulation is deterministic
+        # Uses the raw (unpadded) spectra; datadict holds padded copies after __init__
+        rawdata = self.rawdatadict
+        if snids is None:
+            snids = list(rawdata.keys())
+        else:
+            wanted = set(snids)
+            snids = [x for x in rawdata.keys() if x in wanted]
+        for snid in snids:
+            sn = rawdata[snid]
             for k, spectrum in sn.specdata.items():
-                # weight by ~mag err?
-                err = spectrum.fluxerr / spectrum.flux
-                snr = spectrum.flux / spectrum.fluxerr
                 restWave = spectrum.wavelength / (1 + sn.zHelio)
                 phase = spectrum.phase
 
@@ -2255,15 +2672,31 @@ class SALTResids:
                     )[0][0]
                 # Weight each spectroscopic point's contribution relative to total flux
 
-                self.neffRaw[phaseIndex, :] += ss.binned_statistic(
+                neffRaw[phaseIndex, :] += ss.binned_statistic(
                     restWave,
                     spectrum.flux / spectrum.flux.max() / len(spectrum),
                     bins=self.waveRegularizationBins,
                     statistic="sum",
                 ).statistic
 
-        self.neffRaw = gaussian_filter1d(self.neffRaw, self.phasesmoothingneff, 0)
-        self.neffRaw = gaussian_filter1d(self.neffRaw, self.wavesmoothingneff, 1)
+        neffRaw = gaussian_filter1d(neffRaw, self.phasesmoothingneff, 0)
+        neffRaw = gaussian_filter1d(neffRaw, self.wavesmoothingneff, 1)
+        return neffRaw
+
+    def updateEffectivePoints(self, snids=None):
+        """
+        Updates the "effective number of points" constraining a given bin in
+        phase/wavelength space.
+
+        Only the spectra of ``snids`` count (default: all SNe). With held-out
+        validation SNe this must be the training SNe, otherwise regularization
+        switches off exactly where validation spectra sit, and the validation
+        loss rewards weak regularization.
+
+        Must be called before the first jitted evaluation: ``neff`` is a
+        compile-time constant of the jitted residual functions.
+        """
+        self.neffRaw = self.rawEffectivePoints(snids)
 
         self.neff = self.neffRaw.copy()
         self.neff[self.neff > self.neffmax] = np.inf
@@ -2340,25 +2773,32 @@ class SALTResids:
             plt.savefig(output, dpi=288)
         plt.clf()
 
-    def dyadicRegularization(self, x, neff):
+    # ===== Regularization =====
+    # The unweighted* functions return arrays of shape (n grid points, n components)
+    # that include the bin-count normalization and neff weighting but no
+    # regularization strength; regularizationresids applies sqrt(lambda).
+
+    def _regularizationdenominator(self, fluxes):
+        if self.regularizationScaleMethod == "clippedflux":
+            return jnp.clip(jnp.abs(fluxes), 0.004, None)
+        elif self.regularizationScaleMethod == "fixed":
+            return 1
+        else:
+            raise ValueError(
+                "Unknown regularization scale method %s"
+                % self.regularizationScaleMethod
+            )
+
+    @property
+    def _regularizationbincount(self):
+        return (self.waveBins[0].size - 1) * (self.phaseBins[0].size - 1)
+
+    def unweighteddyadicregularization(self, x, neff):
         """
-        Compute dyadic (cross-derivative) regularization penalty.
+        Dyadic (cross-derivative) regularization without its strength.
 
         Penalizes non-separability in the model surface, i.e., departures
-        from flux(phase, wave) = g(phase) * h(wave). This encourages
-        smooth, physically motivated spectral evolution.
-
-        Parameters
-        ----------
-        x : ndarray
-            Current parameter values.
-        neff : ndarray
-            Effective number of observations at each grid point.
-
-        Returns
-        -------
-        ndarray
-            Regularization residuals for dyadic term.
+        from flux(phase, wave) = g(phase) * h(wave).
         """
         coeffs = x[self.icomponents]
 
@@ -2366,124 +2806,103 @@ class SALTResids:
         dfluxdwave = self.dcompdwavederiv @ coeffs.T
         dfluxdphase = self.dcompdphasederiv @ coeffs.T
         d2fluxdphasedwave = self.ddcompdwavedphase @ coeffs.T
-        if self.regularizationScaleMethod == "clippedflux":
-            denominator = jnp.clip(jnp.abs(fluxes), 0.004, None)
-        elif self.regularizationScaleMethod == "fixed":
-            denominator = 1
-        else:
-            raise ValueError(
-                "Unknown regularization scale method %s"
-                % self.regularizationScaleMethod
-            )
-
-        # Normalization (divided by total number of bins so regularization weights don't have to change with different bin sizes)
-        normalization = jnp.sqrt(
-            self.regulardyad
-            * self.relativeregularizationweights
-            / ((self.waveBins[0].size - 1) * (self.phaseBins[0].size - 1)) ** 2.0
-        )
+        denominator = self._regularizationdenominator(fluxes)
         # 0 if model is locally separable in phase and wavelength i.e. flux=g(phase)* h(wavelength) for arbitrary functions g and h
         numerator = (
             dfluxdphase * dfluxdwave - d2fluxdphasedwave * fluxes
         ) / denominator**2
-        return (
-            normalization[np.newaxis, :] * (numerator / (neff[:, np.newaxis]))
-        ).flatten()
+        # Normalization: divided by total number of bins so regularization weights don't have to change with different bin sizes
+        return numerator / neff[:, np.newaxis] / self._regularizationbincount
 
-    def phaseGradientRegularization(self, x, neff):
-        """
-        Compute phase gradient regularization penalty.
-
-        Penalizes rapid variations in the model surface along the phase
-        axis, weighted by the effective number of observations.
-
-        Parameters
-        ----------
-        x : ndarray
-            Current parameter values.
-        neff : ndarray
-            Effective number of observations at each grid point.
-
-        Returns
-        -------
-        ndarray
-            Regularization residuals for phase gradients.
-        """
+    def unweightedphasegradientregularization(self, x, neff):
+        """Phase-gradient regularization without its strength."""
         coeffs = x[self.icomponents]
         fluxes = self.componentderiv @ coeffs.T
-        if self.regularizationScaleMethod == "clippedflux":
-            denominator = jnp.clip(jnp.abs(fluxes), 0.004, None)
-        elif self.regularizationScaleMethod == "fixed":
-            denominator = 1
-        else:
-            raise ValueError(
-                "Unknown regularization scale method %s"
-                % self.regularizationScaleMethod
-            )
-
+        denominator = self._regularizationdenominator(fluxes)
         dfluxdphase = self.dcompdphasederiv @ coeffs.T
-        normalization = jnp.sqrt(
-            self.regulargradientphase
-            * self.relativeregularizationweights
-            / ((self.waveBins[0].size - 1) * (self.phaseBins[0].size - 1))
-        )
         return (
-            normalization[np.newaxis, :]
-            * (dfluxdphase / denominator / neff[:, np.newaxis])
-        ).flatten()
+            dfluxdphase / denominator / neff[:, np.newaxis]
+        ) / jnp.sqrt(self._regularizationbincount)
 
-    def waveGradientRegularization(self, x, neff):
-        """
-        Compute wavelength gradient regularization penalty.
-
-        Penalizes rapid variations in the model surface along the wavelength
-        axis, weighted by the effective number of observations.
-
-        Parameters
-        ----------
-        x : ndarray
-            Current parameter values.
-        neff : ndarray
-            Effective number of observations at each grid point.
-
-        Returns
-        -------
-        ndarray
-            Regularization residuals for wavelength gradients.
-        """
+    def unweightedwavegradientregularization(self, x, neff):
+        """Wavelength-gradient regularization without its strength."""
         coeffs = x[self.icomponents]
         fluxes = self.componentderiv @ coeffs.T
-        if self.regularizationScaleMethod == "clippedflux":
-            denominator = jnp.clip(jnp.abs(fluxes), 0.004, None)
-        elif self.regularizationScaleMethod == "fixed":
-            denominator = 1
-        else:
-            raise ValueError(
-                "Unknown regularization scale method %s"
-                % self.regularizationScaleMethod
-            )
+        denominator = self._regularizationdenominator(fluxes)
         dfluxdwave = self.dcompdwavederiv @ coeffs.T
-        normalization = jnp.sqrt(
-            self.regulargradientwave
-            * self.relativeregularizationweights
-            / ((self.waveBins[0].size - 1) * (self.phaseBins[0].size - 1))
-        )
+        ncomponents = len(self.icomponents)
         dfluxdwave = (
             dfluxdwave.reshape(
                 self.phaseRegularizationPoints.size,
                 self.waveRegularizationPoints.size,
-                2,
+                ncomponents,
             )
             * (
                 (self.waveRegularizationPoints / self.waveRegularizationPoints.max())
                 ** self.waveregularizationreweighting
             )[np.newaxis, :, np.newaxis]
         ).reshape(
-            self.phaseRegularizationPoints.size * self.waveRegularizationPoints.size, 2
+            self.phaseRegularizationPoints.size * self.waveRegularizationPoints.size,
+            ncomponents,
         )
+        return (dfluxdwave / denominator / neff[:, np.newaxis]) / jnp.sqrt(
+            self._regularizationbincount
+        )
+
+    __regularizationterms__ = (
+        ("dyad", "unweighteddyadicregularization"),
+        ("phase", "unweightedphasegradientregularization"),
+        ("wave", "unweightedwavegradientregularization"),
+    )
+
+    def regularizationresids(self, x, neff, regweights=None):
+        """
+        Weighted regularization residuals.
+
+        Parameters
+        ----------
+        x : ndarray
+            Parameter vector.
+        neff : ndarray
+            Effective number of points per regularization grid point.
+        regweights : SALTregularizationweights, optional
+            Strengths; default from the configuration.
+
+        Returns
+        -------
+        list of ndarray
+            One flattened residual vector per term (dyad, phase, wave).
+        """
+        regweights = self._resolveregweights(regweights)
+        result = []
+        for term, funcname in self.__regularizationterms__:
+            unweighted = getattr(self, funcname)(x, neff)
+            weight = jnp.sqrt(regweights.term(term))
+            result += [(weight[np.newaxis, :] * unweighted).flatten()]
+        return result
+
+    def dyadicRegularization(self, x, neff, regweights=None):
+        """Weighted dyadic regularization residuals."""
+        regweights = self._resolveregweights(regweights)
         return (
-            normalization[np.newaxis, :]
-            * (dfluxdwave / denominator / neff[:, np.newaxis])
+            jnp.sqrt(regweights.term("dyad"))[np.newaxis, :]
+            * self.unweighteddyadicregularization(x, neff)
+        ).flatten()
+
+    def phaseGradientRegularization(self, x, neff, regweights=None):
+        """Weighted phase gradient regularization residuals."""
+        regweights = self._resolveregweights(regweights)
+        return (
+            jnp.sqrt(regweights.term("phase"))[np.newaxis, :]
+            * self.unweightedphasegradientregularization(x, neff)
+        ).flatten()
+
+    def waveGradientRegularization(self, x, neff, regweights=None):
+        """Weighted wavelength gradient regularization residuals."""
+        regweights = self._resolveregweights(regweights)
+        return (
+            jnp.sqrt(regweights.term("wave"))[np.newaxis, :]
+            * self.unweightedwavegradientregularization(x, neff)
         ).flatten()
 
 

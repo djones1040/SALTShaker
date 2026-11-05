@@ -19,6 +19,10 @@ nongaussianprior
 
 Notes
 -----
+Population priors (on the distribution of x1, c, xhost over SNe) use only
+training SNe (the ``*_pop`` index arrays of SALTResids), so that held-out
+validation SNe never enter the primal loss or shift the model's gauge.
+
 Available priors include:
 - Population priors: x1mean, x1std, colormean, colorstretchcorr
 - Model priors: m0prior, m1prior, peakprior
@@ -281,18 +285,18 @@ class SALTPriors:
     
     @prior
     def allcolorcoordinatemean(self,width,x):
-        idxs=np.concatenate([self.ic,self.icoordinates])
+        idxs=np.concatenate([self.ic_pop,self.icoordinates_pop])
         return jax.vmap(robustmean)(x[idxs])/width
     
     @prior
     def allcoordinatestd(self,width,x):
-        idxs=np.concatenate([self.ic,self.icoordinates])
+        idxs=np.concatenate([self.ic_pop,self.icoordinates_pop])
         params=x[idxs]
         return (jnp.var(params,axis=1)-1)/width
         
     @prior
     def allcolorcoordinatecorr(self,width,x):
-        idxs=np.concatenate([self.ic,self.icoordinates])
+        idxs=np.concatenate([self.ic_pop,self.icoordinates_pop])
         numparams=idxs.shape[0]
         params=x[idxs]
         return jnp.array(sum([ [  robustcorrelation(params[i],params[j]) for j in range(i)] for i in range(numparams)],[]))
@@ -301,8 +305,8 @@ class SALTPriors:
     @prior
     def colorstretchcorr(self,width,x):
         """x1 should have no inner product with c"""
-        x1=x[self.ix1]
-        c=x[self.ic][:,0]
+        x1=x[self.ix1_pop]
+        c=x[self.ic_pop][:,0]  # NB: first SN's colour, not c of every SN (pre-existing; makes this prior a no-op)
         if x1.size!=c.size: return np.array([])
         return robustcorrelation(x1,c)/width
 
@@ -310,8 +314,8 @@ class SALTPriors:
     def hoststretchcorr(self,width,x):
         """x1 should have no inner product with xhost"""
 
-        x1=x[self.ix1]
-        xhost=x[self.ixhost]
+        x1=x[self.ix1_pop]
+        xhost=x[self.ixhost_pop]
         if x1.size!=xhost.size: return np.array([])      
         return robustcorrelation(x1,xhost)/width
 
@@ -319,8 +323,8 @@ class SALTPriors:
     def hostcolorcorr(self,width,x):
         """xhost should have no inner product with c"""
 
-        xhost=x[self.ixhost]
-        c=x[self.ic][:,0]
+        xhost=x[self.ixhost_pop]
+        c=x[self.ic_pop][:,0]  # NB: first SN's colour, not c of every SN (pre-existing; makes this prior a no-op)
         if c.size!=xhost.size: return np.array([])
         return robustcorrelation(xhost,c)/width
 
@@ -374,12 +378,12 @@ class SALTPriors:
     @prior
     def colormean(self,width,x):
         """Prior such that the mean of the color population is 0"""
-        return jnp.mean(x[self.ic])/width
+        return jnp.mean(x[self.ic_pop])/width
 
     @prior
     def x1mean(self,width,x):
         """Prior such that the mean of the x1 population is 0"""
-        return jnp.mean(x[self.ix1])/width
+        return jnp.mean(x[self.ix1_pop])/width
 
     # for now host coords should be fixed
     # but in future can allow these to change within their measurement uncertainties
@@ -396,7 +400,7 @@ class SALTPriors:
     @prior
     def x1std(self,width,x):
         """Prior such that the standard deviation of the x1 population is 1"""
-        return (jnp.std(x[self.ix1])-1)/width
+        return (jnp.std(x[self.ix1_pop])-1)/width
 
     @prior
     def m0endalllam(self,width,x):

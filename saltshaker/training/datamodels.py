@@ -183,6 +183,69 @@ def toidentifier(input):
 
 
 @register_pytree_node_class
+class SALTregularizationweights:
+    """
+    Regularization strengths, passed as a traced (non-static) argument.
+
+    The strengths are stored as ``log_lambda`` with shape
+    (3 regularization terms, n_components [+ host]); term order is
+    ``__terms__`` = (dyad, phase, wave). Because this is a pytree of arrays,
+    changing its values between calls of a jitted function changes the result
+    without recompiling -- unlike attributes of the static ``self``.
+
+    Parameters
+    ----------
+    log_lambda : array-like, shape (3, ncomponents)
+        Natural log of the regularization weight per term and component.
+    """
+
+    __terms__ = ("dyad", "phase", "wave")
+    __slots__ = ["log_lambda"]
+
+    def __init__(self, log_lambda):
+        self.log_lambda = log_lambda
+
+    @property
+    def lambdas(self):
+        """Regularization weights (not logged), shape (3, ncomponents)."""
+        return jnp.exp(self.log_lambda)
+
+    def term(self, name):
+        """Weights of one regularization term across components."""
+        return self.lambdas[self.__terms__.index(name)]
+
+    @classmethod
+    def fromstrengths(cls, dyad, phase, wave, relativecomponentweights):
+        """
+        Build the weights from overall per-term strengths and the per-component
+        ratios (the existing ``regulardyad``/``regulargradientphase``/
+        ``regulargradientwave`` and ``variantregularization``/
+        ``mhostregularization`` options).
+        """
+        relative = np.asarray(relativecomponentweights, dtype=float)
+        strengths = np.array([dyad, phase, wave], dtype=float)
+        with np.errstate(divide="ignore"):
+            loglam = np.log(strengths[:, np.newaxis] * relative[np.newaxis, :])
+        return cls(jnp.asarray(loglam))
+
+    def scaled(self, factor):
+        """Return a copy with every weight multiplied by ``factor``."""
+        return type(self)(self.log_lambda + jnp.log(factor))
+
+    def tree_flatten(self):
+        return ((self.log_lambda,), tuple())
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        self = cls.__new__(cls)
+        self.log_lambda = children[0]
+        return self
+
+    def __repr__(self):
+        return f"SALTregularizationweights(lambdas={np.asarray(self.lambdas).tolist()})"
+
+
+@register_pytree_node_class
 class SALTparameters:
     """
     Container for SALT model parameters extracted from parameter vector.
@@ -1120,10 +1183,15 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "phase",
         "flux",
         "fluxerr",
+        "wavelength",
         "restwavelength",
         "recaltermderivs",
         "pcderivsparse",
         "errordesignmat",
+        # Per-spectrum (redshift, MW extinction, padding zeros); if unmapped,
+        # every spectrum in a batch would use the first spectrum's prefactor
+        "varianceprefactor",
+        "padding",
         "uniqueid",
         "n_specrecal",
     }
