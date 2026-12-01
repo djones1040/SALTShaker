@@ -78,7 +78,7 @@ code."""
 
     def test_likelihood_passband_not_preintegrated(self):
         """Light curves with different wavelength coverage batch together, and each
-applies the color law at its own wavelengths."""
+applies the color law at its own wavelengths, with float64 effective wavelengths."""
 
         salt = TrainSALT()
         rt = RunTraining()
@@ -110,6 +110,8 @@ applies the color law at its own wavelengths."""
         np.testing.assert_allclose(batched,unbatched,rtol=1e-12)
 
         for sn,flt,lc in lcs:
+            self.assertEqual(np.asarray(lc.lambdaeff).dtype, np.float64)
+            self.assertEqual(np.asarray(lc.lambdaeffrest).dtype, np.float64)
             pars = SALTparameters(lc,x_modelpars)
             kcor = kcordict[sn.survey][flt]
             wave = saltres.wave[(sn.obswave >= kcor['minlam']) & (sn.obswave <= kcor['maxlam'])]
