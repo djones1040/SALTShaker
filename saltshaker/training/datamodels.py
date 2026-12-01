@@ -667,8 +667,9 @@ class modeledtraininglightcurve(modeledtrainingdata):
         denom = np.trapz(pbspl, sn.obswave[waveidxs])
         pbspl /= denom * HC_ERG_AA
 
-        # Store filter effective wavelength (observer and rest frame)
-        self.lambdaeff = kcordict[sn.survey][lc.filt]["lambdaeff"]
+        # Store filter effective wavelength (observer and rest frame), in float64: the filter
+        # files are float32, and NumPy 2 keeps float32 / float in float32
+        self.lambdaeff = np.float64(kcordict[sn.survey][lc.filt]["lambdaeff"])
         self.lambdaeffrest = self.lambdaeff / (1 + z)
 
         # Shape of the 2D B-spline coefficient grid (phase x wavelength)
