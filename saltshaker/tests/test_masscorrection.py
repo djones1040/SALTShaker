@@ -12,7 +12,7 @@ from saltshaker.training import saltresids
 from saltshaker.training.TrainSALT import _SALT2COLORLAW, RunTraining, TrainSALT
 from saltshaker.training.masscorrection import (
     MASSCORRECTIONFILE, massknotweights, masscorrection, masscorrectionbases, masscorrectionsubspace,
-    readmasscorrection, sampleknotweights, surfacesatmass, writemodelatmass)
+    readmasscorrection, sampleknotweights, surfacesatmass, trainedmassbases, writemodelatmass)
 from saltshaker.util import readutils
 from saltshaker.util.salt3_sncosmo import SALT3Source
 from saltshaker.validation.masscorrectionplots import BANDS, deltamagnitudes, plotmasscorrection, readtemplates
@@ -85,8 +85,53 @@ class test_masscorrection_functions(unittest.TestCase):
         result = masscorrection(weights, perknot.reshape(2, -1), phasebasis, wavebasis, subspace)
         np.testing.assert_allclose(result, np.reshape(expected, (2, -1)), rtol=1e-12)
 
+    def test_trained_bases_start_at_fixed_bases(self):
+        """Orthonormal basis parameters give the fixed bases, and a projector onto the fixed subspace."""
+        rng = np.random.default_rng(6)
+        m0, m1 = rng.normal(size=(20, 30)), rng.normal(size=(20, 30))
+        phasebasis, wavebasis = masscorrectionbases([m0, m1], 3)
+        references = np.array([rng.normal(size=(20, 30)) for _ in range(3)])
+        scale = np.linalg.norm(m0)
+        trained = trainedmassbases(jnp.concatenate([(phasebasis / scale).ravel(), wavebasis.ravel()]),
+                                   references, scale)
+        subspace = masscorrectionsubspace(phasebasis, wavebasis, references)
+        for result, expected in zip(trained, [phasebasis, wavebasis, subspace @ subspace.T]):
+            np.testing.assert_allclose(result, expected, rtol=0, atol=1e-10 * np.abs(expected).max())
+
+    def test_trained_bases_meet_conditions(self):
+        """For any basis parameters, corrections are orthogonal to every reference, and scaling or shearing the parameters changes nothing."""
+        rng = np.random.default_rng(7)
+        references = np.array([rng.normal(size=(20, 30)) for _ in range(3)])
+        phase, wave = rng.normal(size=(20, 3)), rng.normal(size=(3, 30))
+        pars = jnp.concatenate([phase.ravel(), wave.ravel()])
+        phasebasis, wavebasis, projector = trainedmassbases(pars, references, 5.0)
+        np.testing.assert_allclose(phasebasis.T @ phasebasis, 25 * np.eye(3), atol=1e-10)
+        np.testing.assert_allclose(wavebasis @ wavebasis.T, np.eye(3), atol=1e-12)
+        weights, perknot = np.array([0.2, 0.5, 0.3]), rng.normal(size=(2, 2 * 9))
+        correction = np.asarray(masscorrection(weights, perknot, phasebasis, wavebasis, projector)).reshape(2, 20, 30)
+        for component in correction:
+            for ref in references:
+                self.assertAlmostEqual(np.sum(component * ref) / np.linalg.norm(component) / np.linalg.norm(ref), 0, places=12)
+        sheared = jnp.concatenate([(phase @ np.triu(rng.uniform(0.5, 2, size=(3, 3)))).ravel(),
+                                   (np.tril(rng.uniform(0.5, 2, size=(3, 3))) @ wave).ravel()])
+        for result, expected in zip(trainedmassbases(sheared, references, 5.0), (phasebasis, wavebasis, projector)):
+            np.testing.assert_allclose(result, expected, rtol=0, atol=1e-10 * np.abs(expected).max())
+
+    def test_trained_bases_gradient_at_orthonormal_start(self):
+        """The correction's gradient with respect to orthonormal basis parameters is finite and nonzero."""
+        rng = np.random.default_rng(8)
+        references = np.array([rng.normal(size=(20, 30)) for _ in range(3)])
+        start = jnp.concatenate([np.linalg.qr(rng.normal(size=(20, 3)))[0].ravel(),
+                                 np.linalg.qr(rng.normal(size=(30, 3)))[0].T.ravel()])
+        weights, perknot = np.array([0.2, 0.5, 0.3]), rng.normal(size=(2, 2 * 9))
+        grad = jax.grad(lambda pars: jnp.sum(masscorrection(
+            weights, perknot, *trainedmassbases(pars, references, 5.0)) ** 2))(start)
+        self.assertTrue(np.isfinite(grad).all())
+        self.assertGreater(np.abs(grad).max(), 0)
+
 
 class test_masscorrection_training(unittest.TestCase):
+    options = {}
 
     @staticmethod
     def configuredtrainer(**options):
@@ -100,7 +145,7 @@ class test_masscorrection_training(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        salt = cls.configuredtrainer()
+        salt = cls.configuredtrainer(**cls.options)
         cls.datadict = readutils.rdAllData(
             'testdata/data/SALT3TRAIN_K21_CSPDR3/SALT3TRAIN_K21_CSPDR3.LIST', False, dospec=True,
             peakmjdlist='testdata/test_pkmjd.LIST', binspecres=None, snparlist='testdata/test_pars.LIST',
@@ -114,12 +159,13 @@ class test_masscorrection_training(unittest.TestCase):
         cls.x = np.asarray(x).copy()
         cls.x[cls.res.imasscorr.flatten()] = rng.normal(scale=0.1, size=cls.res.imasscorr.size)
         cls.x[cls.res.ix1] = rng.normal(0.3, 1.5, size=cls.res.ix1.size)
+        # Trained bases away from their start
+        cls.x[cls.res.imasscorrbasis] += rng.normal(scale=0.01, size=cls.res.imasscorrbasis.size)
 
     def explicitlycorrected(self, sn):
         """Parameters with sn's correction added to the components and the correction parameters zeroed"""
         res = self.res
-        delta = np.asarray(masscorrection(res.massknotweights[sn], self.x[res.imasscorr],
-                                          res.masscorrphasebasis, res.masscorrwavebasis, res.masscorrsubspace))
+        delta = np.asarray(masscorrection(res.massknotweights[sn], self.x[res.imasscorr], *res.masscorrbasesat(self.x)))
         explicit = self.x.copy()
         explicit[res.imasscorr.flatten()] = 0
         for i in range(res.n_components):
@@ -133,7 +179,7 @@ class test_masscorrection_training(unittest.TestCase):
         self.salt.wrtoutput(outdir, result, None, None, self.datadict)
 
     def resumedparameters(self, outdir, **options):
-        salt = self.configuredtrainer(resume_from_outputdir=outdir, **options)
+        salt = self.configuredtrainer(resume_from_outputdir=outdir, **{**self.options, **options})
         salt.kcordict = self.salt.kcordict
         return salt.initialParameters(self.datadict)
 
@@ -196,7 +242,7 @@ class test_masscorrection_training(unittest.TestCase):
         bflux = np.asarray(res.constraints.__maximumlightpcderiv__.todense())
         for k in range(1, len(res.masscorrection_knots)):
             knot = np.asarray(masscorrection(np.eye(len(res.masscorrection_knots))[k], self.x[res.imasscorr],
-                                             res.masscorrphasebasis, res.masscorrwavebasis, res.masscorrsubspace))
+                                             *res.masscorrbasesat(self.x)))
             for correction in knot:
                 np.testing.assert_allclose(bflux @ correction, 0, atol=1e-12 * np.abs(bflux @ m0.flatten()).max())
                 for ref in [m1, colored]:
@@ -206,8 +252,7 @@ class test_masscorrection_training(unittest.TestCase):
     def test_correction_averages_to_zero(self):
         """The correction averages to zero over the training sample."""
         res = self.res
-        corrections = [np.asarray(masscorrection(w, self.x[res.imasscorr], res.masscorrphasebasis,
-                                                 res.masscorrwavebasis, res.masscorrsubspace))
+        corrections = [np.asarray(masscorrection(w, self.x[res.imasscorr], *res.masscorrbasesat(self.x)))
                        for w in res.massknotweights.values()]
         np.testing.assert_allclose(np.mean(corrections, axis=0), 0, atol=1e-12 * np.abs(corrections).max())
 
@@ -295,12 +340,55 @@ class test_masscorrection_training(unittest.TestCase):
         res = self.res
         x = self.x.copy()
         knots = np.array(res.masscorrection_knots)
-        pattern = np.random.default_rng(4).normal(size=(res.n_components, 1, res.masscorrsubspace.shape[1]))
+        pattern = np.random.default_rng(4).normal(size=(res.n_components, 1, res.imasscorr.shape[1] // (knots.size - 1)))
         offsets = (knots[1:] - knots[0])[np.newaxis, :, np.newaxis]
         x[res.imasscorr] = (offsets * pattern).reshape(res.n_components, -1)
         np.testing.assert_allclose(res.priors.priors['masscorrsmooth'](1e-3, x), 0, atol=1e-10)
         x[res.imasscorr] = (offsets ** 2 * pattern).reshape(res.n_components, -1)
         self.assertGreater(np.abs(res.priors.priors['masscorrsmooth'](1e-3, x)).max(), 1)
+
+
+class test_masscorrection_trainablebases(test_masscorrection_training):
+    """The training tests with trained bases, away from their start."""
+    options = dict(masscorrection_trainablebases=True)
+
+    def test_bases_start_at_fixed_bases(self):
+        """The initial basis parameters give the fixed bases and a projector onto their subspace."""
+        res = self.res
+        phasebasis, wavebasis, projector = (np.asarray(b) for b in res.masscorrbasesat(self.xinit))
+        np.testing.assert_allclose(phasebasis, res.masscorrphasebasis, rtol=0, atol=1e-10 * np.abs(phasebasis).max())
+        np.testing.assert_allclose(wavebasis, res.masscorrwavebasis, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(projector, res.masscorrsubspace @ res.masscorrsubspace.T, rtol=0, atol=1e-10)
+
+    def test_photometry_recovers_injected_correction(self):
+        """Light-curve fluxes determine every correction coordinate except the three per knot and component that the projector removes."""
+        res = self.res
+        icorr = res.imasscorr.flatten()
+        lcs = [lc for sn in res.datadict.values() for lc in sn.photdata.values()]
+        jacobian = np.asarray(jax.jacfwd(lambda corr: jnp.concatenate(
+            [lc.modelflux(jnp.array(self.x).at[icorr].set(corr)) for lc in lcs]))(jnp.zeros(icorr.size)))
+        removed = 3 * res.n_components * (len(res.masscorrection_knots) - 1)
+        self.assertEqual(np.linalg.matrix_rank(jacobian), icorr.size - removed)
+
+    def test_likelihood_gradient_reaches_bases(self):
+        """The photometric likelihood's gradient with respect to the basis parameters is finite and nonzero."""
+        res = self.res
+        grad = np.asarray(jax.grad(lambda x: res.batchedphotlikelihood(x, None, False, False))(jnp.array(self.x)))
+        self.assertTrue(np.isfinite(grad[res.imasscorrbasis]).all())
+        self.assertGreater(np.abs(grad[res.imasscorrbasis]).max(), 0)
+
+    def test_output_holds_trained_bases(self):
+        """The written bases are the trained ones, with the subspace their projector keeps, and resuming restores the basis parameters."""
+        res = self.res
+        with tempfile.TemporaryDirectory() as outdir:
+            self.writeoutput(outdir)
+            saved = readmasscorrection(outdir)[0]
+            phasebasis, wavebasis, projector = (np.asarray(b) for b in res.masscorrbasesat(self.x))
+            np.testing.assert_allclose(saved.phasebasis, phasebasis, rtol=1e-12)
+            np.testing.assert_allclose(saved.wavebasis, wavebasis, rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(saved.subspace @ saved.subspace.T, projector, atol=1e-10)
+            guess = self.resumedparameters(outdir)[0]
+            np.testing.assert_allclose(guess[res.imasscorrbasis], self.x[res.imasscorrbasis], rtol=1e-14)
 
 
 if __name__ == "__main__":
