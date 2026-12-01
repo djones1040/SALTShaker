@@ -323,8 +323,12 @@ def batchedmodelfunctions(function, batcheddata, dtype, flatten=False, sum=False
                     except:
                         pass
 
+            # JAX maps only numeric arrays, so string fields such as uniqueid stay out of the call
+            numeric = [not (hasattr(y, "dtype") and y.dtype.kind in "US") for y in batch]
+            batch = type(batch)(y if keep else None for y, keep in zip(batch, numeric))
             inaxes = (
-                [(0 if (x in dtype.__ismapped__) else None) for x in dtype.__slots__],
+                [(0 if (x in dtype.__ismapped__ and keep) else None)
+                 for x, keep in zip(dtype.__slots__, numeric)],
                 newpars.mappingaxes,
                 *walkargumenttree(newargs, targetsize),
             )
