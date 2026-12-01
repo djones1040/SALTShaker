@@ -1,21 +1,51 @@
+"""
+Prior definitions for SALT3 model training.
+
+This module defines Gaussian and non-Gaussian priors used to constrain
+the SALT3 model during training. Priors are registered using decorators
+and applied via the SALTPriors class.
+
+Classes
+-------
+SALTPriors
+    Handler for computing prior residuals and log-likelihoods.
+
+Functions
+---------
+prior
+    Decorator to register a Gaussian prior function.
+nongaussianprior
+    Decorator to register a non-Gaussian prior function.
+
+Notes
+-----
+Available priors include:
+- Population priors: x1mean, x1std, colormean, colorstretchcorr
+- Model priors: m0prior, m1prior, peakprior
+- Recalibration priors: recalprior, recalcolorprior
+- Boundary priors: bounded parameter constraints
+"""
 import numpy as np
 from jax import numpy as jnp
 import jax
 from jax import lax
-from jax.experimental import sparse 
-
+from jax.experimental import sparse
 
 from functools import partial
 from saltshaker.util.jaxoptions import jaxoptions
+from saltshaker.util import batching
+from saltshaker.training import datamodels
+from saltshaker.util.bsplinebasis import tensorbsplinebasis
+from saltshaker.util.sparseutils import bcoofromdense
 
 from inspect import signature
 
-from scipy.interpolate import splprep,splev,interp1d,interp2d,RegularGridInterpolator,RectBivariateSpline
+from scipy.interpolate import splprep, splev, bisplrep, interp1d, interp2d, RegularGridInterpolator, RectBivariateSpline
 from saltshaker.util.jax_bspline import jax_bisplev as bisplev
 from sncosmo.salt2utils import SALT2ColorLaw
 from scipy.special import factorial
 import logging
-log=logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
 __priors__=dict()
 def prior(prior):
@@ -82,8 +112,31 @@ def robustmean(x):
     return jnp.mean(jpsi(x-jnp.median(x)))+jnp.median(x)
 
 class SALTPriors:
+    """
+    Handler for prior probabilities in SALT3 training.
 
-    def __init__(self,SALTResidsObj):
+    Manages Gaussian and non-Gaussian priors on model parameters,
+    including population statistics (x1, c distributions), model
+    normalization, and parameter bounds.
+
+    Parameters
+    ----------
+    SALTResidsObj : SALTResids
+        Parent residuals object providing parameter indices and options.
+
+    Attributes
+    ----------
+    priors : dict
+        Dictionary of registered Gaussian prior functions.
+    nongaussianpriors : dict
+        Dictionary of registered non-Gaussian prior functions.
+    parameterbounds : tuple
+        Lower bounds, upper bounds, and widths for bounded parameters.
+    priorexecutionlist : list
+        List of (prior_name, width) tuples to evaluate.
+    """
+
+    def __init__(self, SALTResidsObj):
         for k in SALTResidsObj.__dict__.keys():
             self.__dict__[k] = SALTResidsObj.__dict__[k]
         self.SALTModel = SALTResidsObj.SALTModel
@@ -91,6 +144,15 @@ class SALTPriors:
         
         self.priors={ key: partial(__priors__[key],self) for key in __priors__}
         self.nongaussianpriors={ key: partial(__nongaussianpriors__[key],self) for key in __nongaussianpriors__}
+        thinning=4
+        self.batchedrecalterms=batching.batchedmodelfunctions(
+            lambda spectrum,pars: spectrum.recaltermderivs[::thinning,:] @ pars.spcrcl,
+            self.batchedspecdata, datamodels.modeledtrainingspectrum, flatten=True
+        )
+        self.batchedrecaldeviations=batching.batchedmodelfunctions(
+            lambda spectrum,pars: spectrum.recalcolordeviation(pars)[::thinning],
+            self.batchedspecdata, datamodels.modeledtrainingspectrum, flatten=True
+        )
         if len(self.usePriors) != len(self.priorWidths):
             raise RuntimeError('length of priors does not equal length of prior widths!')
 
@@ -117,34 +179,30 @@ class SALTPriors:
         self._use_tt = getattr(self, 'surface_type', 'bspline') == 'tt'
         if self._use_tt:
             self._tt_core_sizes = getattr(self, 'tt_core_sizes', None)
-
-        from saltshaker.util.jax_bspline import (
-            compute_derivInterp_spec_fast, compute_derivInterp_spec_fast_dx,
-            compute_derivInterp_fast)
-
+        # B-spline coefficients per component, which TT parameters expand to
         n_bs = getattr(self, 'n_bspline_coeffs', self.im0.size)
         passbandColorExp = self.kcordict['default']['Bpbspl']
         intmult = (self.wave[1]-self.wave[0])*self.fluxfactor['default']['B']
+        # B-band weights per basis function: zero unless phase 0 is in its support,
+        # and integrated only over wavelengths strictly inside its support
+        phaseind, waveind = np.divmod(np.arange(n_bs), self.waveknotloc.size-self.bsorder-1)
+        atpeak = (self.phaseknotloc[phaseind] <= 0) & (0 <= self.phaseknotloc[phaseind+self.bsorder+1])
+        inbounds = ((self.wave[:, np.newaxis] > self.waveknotloc[waveind])
+                    & (self.wave[:, np.newaxis] < self.waveknotloc[waveind+self.bsorder+1]))
+        bandweights = passbandColorExp[:, np.newaxis] * inbounds * atpeak
 
-        # Peak prior derivative (phase derivative dx=1 at phase=0)
-        derivInterp_dx = compute_derivInterp_spec_fast_dx(
-            0.0, self.wave, self.phaseknotloc, self.waveknotloc, self.bsorder, n_bs, dx=1)
-        m0Bderivjac = np.sum(passbandColorExp[:, np.newaxis] * derivInterp_dx, axis=0) * intmult
-        self.__peakpriorderiv__=sparse.BCOO.fromdense(m0Bderivjac)
+        peakbasis = tensorbsplinebasis([0], self.wave, self.phaseknotloc, self.waveknotloc, self.bsorder, dx=1)[0]
+        m0Bderivjac = (bandweights * peakbasis).sum(axis=0) * intmult
+        self.__peakpriorderiv__=bcoofromdense(m0Bderivjac)
 
-        # Maximum light derivative (no phase derivative, at phase=0)
-        derivInterp_all = compute_derivInterp_spec_fast(
-            0.0, self.wave, self.phaseknotloc, self.waveknotloc, self.bsorder, n_bs)
-        fluxDeriv = np.sum(passbandColorExp[:, np.newaxis] * derivInterp_all, axis=0) * intmult
-        self.__maximumlightpcderiv__=sparse.BCOO.fromdense(fluxDeriv)
+        peakbasis = tensorbsplinebasis([0], self.wave, self.phaseknotloc, self.waveknotloc, self.bsorder)[0]
+        fluxDeriv = (bandweights * peakbasis).sum(axis=0) * intmult
+        self.__maximumlightpcderiv__=bcoofromdense(fluxDeriv)
 
-        # Initial phase derivative (2 phase points, thinned wavelength grid)
         thinning=4
-        jacobian = compute_derivInterp_fast(
-            self.phase[:2], self.wave[::thinning],
-            self.phaseknotloc, self.waveknotloc, self.bsorder, n_bs)
-        jacobian = jacobian.reshape(2 * self.wave[::thinning].size, n_bs)
-        self.__initialphasepcderiv__=sparse.BCOO.fromdense(jacobian)
+        jacobian = tensorbsplinebasis(self.phase[:2], self.wave[::thinning], self.phaseknotloc,
+                                      self.waveknotloc, self.bsorder).reshape(-1, n_bs)
+        self.__initialphasepcderiv__=bcoofromdense(jacobian)
         
         
         self.__componentderivs__=SALTResidsObj.componentderiv
@@ -156,11 +214,23 @@ class SALTPriors:
         self.numresids=jax.eval_shape(self.priorresids,np.random.normal(1e-1,size=self.npar)).shape[0]
 
         
-    @partial(jaxoptions, static_argnums=[0],static_argnames= ['self'],diff_argnum=1)
-    def priorresids(self,x):
-        """Given a parameter vector returns a residuals vector representing the priors"""
+    @partial(jaxoptions, static_argnums=[0], static_argnames=['self'], diff_argnum=1)
+    def priorresids(self, x):
+        """
+        Compute prior residuals for least-squares fitting.
 
-        residuals=[]
+        Parameters
+        ----------
+        x : ndarray
+            Current parameter values.
+
+        Returns
+        -------
+        ndarray
+            Concatenated residual vector from all active priors.
+            For Gaussian priors, residual = (value - target) / width.
+        """
+        residuals = []
         for prior,width in self.priorexecutionlist:
             try:
                 priorFunction=self.priors[prior]
@@ -171,11 +241,23 @@ class SALTPriors:
         #jax.debug.breakpoint()
         return jnp.concatenate(  residuals)
 
-    @partial(jaxoptions, static_argnums=[0],static_argnames= ['self'],diff_argnum=1)        
-    def priorloglike(self,x):
-        """Given a parameter vector returns a residuals vector representing the priors"""
+    @partial(jaxoptions, static_argnums=[0], static_argnames=['self'], diff_argnum=1)
+    def priorloglike(self, x):
+        """
+        Compute total prior log-likelihood.
 
-        loglike=0.
+        Parameters
+        ----------
+        x : ndarray
+            Current parameter values.
+
+        Returns
+        -------
+        float
+            Sum of log-likelihoods from all active priors.
+            Includes both Gaussian (-0.5 * residual^2) and non-Gaussian terms.
+        """
+        loglike = 0.
         for prior,width in self.priorexecutionlist:
             try:
                 priorFunction=self.priors[prior]
@@ -295,20 +377,32 @@ class SALTPriors:
             return self.__maximumlightpcderiv__ @ (core_p @ core_w).ravel() / (self.bstdflux* width)
         return self.__maximumlightpcderiv__ @ x[self.imhost] / (self.bstdflux* width)
 
+    def masscorrperknot(self,x):
+        """Host-mass correction coordinates, shape (n_components, n_knots, n_subspace), in units of M0"""
+        later=x[self.imasscorr].reshape(self.imasscorr.shape[0],len(self.masscorrection_knots)-1,-1)
+        return jnp.concatenate([jnp.zeros_like(later[:,:1]),later],axis=1)
+
+    @prior
+    def masscorrsmooth(self,width,x):
+        """The host-mass correction changes linearly with log mass; width is in units of M0 per dex squared"""
+        if not self.imasscorr.size: return jnp.zeros(0)
+        slopes=jnp.diff(self.masscorrperknot(x),axis=1)/np.diff(self.masscorrection_knots)[np.newaxis,:,np.newaxis]
+        return jnp.diff(slopes,axis=1).flatten()/width
+
     
     @prior
     def recalprior(self,width,x):
         """Prior on all spectral recalibration"""
-        residuals=[]
-        thinning=4
-        for snid,sn in self.datadict.items():
-            for k,spectrum in sn.specdata.items():
+        if len(self.batchedspecdata)==0:
+            return np.array([])
+        return self.batchedrecalterms(x)/width
 
-                coeffs=x[spectrum.ispcrcl]
-                recalterm=spectrum.recaltermderivs[::thinning,:] @ coeffs
-
-                residuals+=[(recalterm/width)]
-        return jnp.concatenate(residuals)
+    @prior
+    def recalcolorprior(self,width,x):
+        """Prior on the deviation of all spectral recalibration from the color law"""
+        if len(self.batchedspecdata)==0:
+            return np.array([])
+        return self.batchedrecaldeviations(x)/width
     
     @prior
     def m0positiveprior(self,width,x):
@@ -351,7 +445,12 @@ class SALTPriors:
     def m1endalllam(self,width,x):
         """Prior such that at early times there is no flux"""
         return self.__initialphasepcderiv__ @ self._expand_m1(x)/width
-                    
+
+    @nongaussianprior
+    def surverrfloorprior(self,width,x):
+        """Prior on survey-specific error floors, with a gamma distribution to enforce positivity"""
+        return   jax.scipy.stats.gamma.logpdf(x[self.isurverrfloor],2,scale=width)
+                   
         
         
 

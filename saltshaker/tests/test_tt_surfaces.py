@@ -216,13 +216,14 @@ class TestSALTShakerIntegration(unittest.TestCase):
         self.assertEqual(salt.options.tt_mass_bins, 0)
 
     def test_host_logmass_in_slots(self):
-        """host_logmass should be in all relevant class slots."""
+        """The SNe carry the host mass the reader takes, and the modeled light curves and spectra the TT mass axis's."""
         from saltshaker.util.readutils import SALTtrainingSN
         from saltshaker.training.datamodels import (
-            SALTfitcacheSN, modeledtraininglightcurve)
-        self.assertIn('host_logmass', SALTtrainingSN.__slots__)
-        self.assertIn('host_logmass', SALTfitcacheSN.__slots__)
+            SALTfitcacheSN, modeledtraininglightcurve, modeledtrainingspectrum)
+        self.assertIn('hostlogmass', SALTtrainingSN.__slots__)
+        self.assertTrue(issubclass(SALTfitcacheSN, SALTtrainingSN))
         self.assertIn('host_logmass', modeledtraininglightcurve.__slots__)
+        self.assertIn('host_logmass', modeledtrainingspectrum.__slots__)
 
     def test_tt_attributes_in_lightcurve_slots(self):
         """TT-specific attributes should be available on modeledtraininglightcurve."""

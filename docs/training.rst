@@ -1,3 +1,5 @@
+.. _training:
+
 ************************
 Training the SALT3 Model
 ************************
@@ -97,13 +99,14 @@ specrecal                      1                 if 1 (or True), do the spectral
 n_processes                    1                 **deprecated**
 estimate_tpk                   False             **not recommended** estimate time of maximum light for each SN before beginning the training.  Not robust.
 fix_t0                         False             **deprecated**
-n_min_specrecal                3                 minimum number of parameters for the spectral recalibration polynomial
-n_max_specrecal                10                maximum number of parameters for the spectral recalibration polynomial
+n_min_specrecal                3                 minimum number of parameters for the spectral recalibration
+n_max_specrecal                10                maximum number of parameters for the spectral recalibration
 regulargradientphase           1e4               amplitude of gradient regularization chi^2 penalty for phase (**semi-arbitrary**)
 regulargradientwave            1e5               amplitude of gradient regularization chi^2 penalty for wavelength (**semi-arbitrary**)
 regulardyad                    1e4               amplitude of dyadic regularization chi^2 penalty (**semi-arbitrary**)
 m1regularization               100               multiply regularization amplitude for the M1 component by this amount (**semi-arbitrary**)
 specrange_wavescale_specrecal  2500              normalizes the spectra for recalibration
+specrecalmethod                polynomial        basis of the spectral recalibration: :code:`polynomial`, or :code:`quadraticspline` with uniform knots across each spectrum
 n_specrecal_per_lightcurve     0.5               add one spectral recal parameter for every two photometric bands in a given SN
 regularizationScaleMethod      fixed             options for adjusting regularization scale in :code:`training/saltresids.py`
 wavesmoothingneff              1                 Gaussian smoothing scale for the amount of training data at each wavelength for smoothly varying Neff
@@ -132,7 +135,9 @@ n_colorscatpars                5                 number of parameters used to de
 n_components                   2                 number of model components (M0, M1) - additional components not yet allowed
 error_snake_phase_binsize      6                 spacing in days for the SALT error model B-spline interpolation
 error_snake_wave_binsize       1200              spacing in Angstroms for the SALT error model B-spline interpolation
-use_snpca_knots                False             if true, use the knot locations from the SALT2 training
+use_snpca_knots                False             if true, use the knot locations from the SALT2 training.  Legacy option, only used if :code:`splineknotspacingmethod` is not set
+splineknotspacingmethod        not set           spacing of model knots: :code:`uniform`, :code:`snpca` (SALT2 training locations), or :code:`adaptive` (wavelength knots follow the density of the spectra, with :code:`wavesplineres` as the smallest spacing)
+adaptive_waveknots_tuning      1                 for adaptive knots, high values give ~ uniform spacing, low values reduce resolution where spectra are not present
 surface_type                   bspline           surface parameterization: ``bspline`` (default) or ``tt`` (Tensor Train). See :doc:`tt_surfaces` for details.
 tt_rank                        5                 TT decomposition rank (only used when ``surface_type = tt``)
 tt_mass_bins                   0                 number of host-mass grid points for TT mass dimension (0 = disabled)
@@ -147,6 +152,7 @@ colorstretchcorr               1e-4              color and stretch should not be
 colormean                      1e-3              mean sample color is zero
 m0positiveprior                1e-2              M0 is not allowed to be negative
 recalprior                     50                don't allow spectral recalibration to go crazy
+recalcolorprior                not set           spectral recalibration should follow the color law, which it replaces in the spectral model
 
 [bounds]
 x1                             -5,5,0.01         min,max,prior width on x1
