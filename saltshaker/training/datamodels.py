@@ -37,6 +37,7 @@ from scipy import sparse as scisparse
 from saltshaker.util.bsplinebasis import bsplinebasis, tensorproductnonzeros
 from saltshaker.util.sparseutils import bcoofromdense, bcoofromnonzeros
 import numpy as np
+from scipy.integrate import trapezoid
 
 from jax import numpy as jnp
 import jax
@@ -617,7 +618,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         # Multiply by wavelength (photon counting) and normalize
         # Division by HC_ERG_AA converts from energy to photon flux
         pbspl *= sn.obswave[waveidxs]
-        denom = np.trapz(pbspl, sn.obswave[waveidxs])
+        denom = trapezoid(pbspl, sn.obswave[waveidxs])
         pbspl /= denom * HC_ERG_AA
 
         # Store filter effective wavelength (observer and rest frame), in float64: the filter

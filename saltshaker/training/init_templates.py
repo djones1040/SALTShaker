@@ -23,6 +23,7 @@ synphotB
 import warnings
 
 import numpy as np
+from scipy.integrate import trapezoid
 from scipy.interpolate import bisplrep, bisplev, RegularGridInterpolator
 from scipy.interpolate import interp1d
 from sncosmo.constants import HC_ERG_AA
@@ -775,7 +776,7 @@ def synphotB(sourcewave,sourceflux,zpoff,redshift=0,
 	pbspl = np.interp(obswave[g],filtwave,filttrans)
 	pbspl *= obswave[g]
 
-	res = np.trapz(pbspl*sourceflux[g]/HC_ERG_AA,obswave[g])/np.trapz(pbspl,obswave[g])
+	res = trapezoid(pbspl*sourceflux[g]/HC_ERG_AA,obswave[g])/trapezoid(pbspl,obswave[g])
 	return(zpoff-2.5*np.log10(res))
 
 def synphotBflux(sourcewave,sourceflux,zpoff,redshift=0,
@@ -813,5 +814,5 @@ def synphotBflux(sourcewave,sourceflux,zpoff,redshift=0,
 	pbspl = np.interp(obswave[g],filtwave,filttrans)
 	pbspl *= obswave[g]
 
-	res = np.trapz(pbspl*sourceflux[g]/HC_ERG_AA,obswave[g])/np.trapz(pbspl,obswave[g])
+	res = trapezoid(pbspl*sourceflux[g]/HC_ERG_AA,obswave[g])/trapezoid(pbspl,obswave[g])
 	return res
