@@ -434,7 +434,7 @@ class SALTResids:
                 )
                 self.bbandpbspl *= self.wave[self.bbandoverlap]
                 self.bbandpbspl /= (
-                    np.trapz(self.bbandpbspl, self.wave[self.bbandoverlap]) * HC_ERG_AA
+                    trapz(self.bbandpbspl, self.wave[self.bbandoverlap]) * HC_ERG_AA
                 )
                 self.stdmag[survey]["B"] = synphot(
                     self.kcordict[survey]["primarywave"],
@@ -508,7 +508,7 @@ class SALTResids:
         pbspl = np.interp(self.wave, filtwave, filttrans, left=0, right=0)
 
         pbspl *= self.wave
-        denom = np.trapz(pbspl, self.wave)
+        denom = trapz(pbspl, self.wave)
         pbspl /= denom * HC_ERG_AA
         self.kcordict["default"]["Bpbspl"] = pbspl
         self.kcordict["default"]["dwave"] = self.wave[1] - self.wave[0]
@@ -520,7 +520,7 @@ class SALTResids:
         pbspl = np.interp(self.wave, filtwave, filttrans, left=0, right=0)
 
         pbspl *= self.wave
-        denom = np.trapz(pbspl, self.wave)
+        denom = trapz(pbspl, self.wave)
         pbspl /= denom * HC_ERG_AA
         self.kcordict["default"]["Vpbspl"] = pbspl
 

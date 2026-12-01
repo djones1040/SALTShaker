@@ -15,6 +15,7 @@ import os, sys
 import argparse
 import configparser
 import numpy as np
+from scipy.integrate import trapezoid
 from saltshaker.config import config_rootdir
 from saltshaker.config.configparsing import *
 
@@ -662,11 +663,11 @@ class TrainSALTBase:
             filtwave / (1 + z) < self.options.waverange[1]
         )
         return (
-            np.trapz(
+            trapezoid(
                 (filttrans * filtwave / (1 + z))[filtRange],
                 filtwave[filtRange] / (1 + z),
             )
-            / np.trapz(filttrans * filtwave / (1 + z), filtwave / (1 + z))
+            / trapezoid(filttrans * filtwave / (1 + z), filtwave / (1 + z))
             > 1 - self.options.filter_mass_tolerance
         )
 

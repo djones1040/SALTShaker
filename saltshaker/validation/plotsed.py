@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import numpy as np
+from scipy.integrate import trapezoid
 import pylab as plt
 import sncosmo
 from saltshaker.util import snana
@@ -18,7 +19,7 @@ def plot_io_sed(inputfile='../initfiles/hsiao07.dat',
 	#Normalize fluxes at peak s.t. total emitted light is equal
 	owave=np.unique(owave)
 	iwave=np.unique(iwave)
-	normalization=np.trapz(get_interpolated_flux(0,iflux,iphase), iwave )/np.trapz(get_interpolated_flux(0,oflux,ophase), owave )
+	normalization=trapezoid(get_interpolated_flux(0,iflux,iphase), iwave )/trapezoid(get_interpolated_flux(0,oflux,ophase), owave )
 	oflux*=normalization
 	
 		

@@ -4,6 +4,7 @@ import os
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.integrate import trapezoid
 import sncosmo
 from matplotlib.colors import LinearSegmentedColormap
 from scipy.stats import norm
@@ -26,7 +27,7 @@ def bandfluxes(surface, wave, bands=BANDS):
     for band in bands:
         bandpass = sncosmo.get_bandpass(band)
         trans = np.interp(wave, bandpass.wave, bandpass.trans, left=0, right=0)
-        fluxes.append(np.trapz(surface * trans * wave, wave, axis=-1))
+        fluxes.append(trapezoid(surface * trans * wave, wave, axis=-1))
     return np.array(fluxes)
 
 

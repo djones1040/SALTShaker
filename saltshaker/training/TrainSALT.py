@@ -39,6 +39,7 @@ from __future__ import print_function
 import argparse
 import configparser
 import numpy as np
+from scipy.integrate import trapezoid
 import sys
 import multiprocessing
 import pickle
@@ -176,7 +177,7 @@ def _RatioToSatisfyDefinitions(phase, wave, kcordict, components):
     pbspl = np.interp(wave, filtwave, filttrans, left=0, right=0)
 
     pbspl *= wave
-    denom = np.trapz(pbspl, wave)
+    denom = trapezoid(pbspl, wave)
     pbspl /= denom * HC_ERG_AA
     kcordict["default"]["Bpbspl"] = pbspl
 

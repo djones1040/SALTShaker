@@ -37,6 +37,7 @@ from scipy import sparse as scisparse
 from saltshaker.util.bsplinebasis import bsplinebasis, tensorproductnonzeros
 from saltshaker.util.sparseutils import bcoofromdense, bcoofromnonzeros
 import numpy as np
+from scipy.integrate import trapezoid
 
 from jax import numpy as jnp
 import jax
@@ -617,11 +618,12 @@ class modeledtraininglightcurve(modeledtrainingdata):
         # Multiply by wavelength (photon counting) and normalize
         # Division by HC_ERG_AA converts from energy to photon flux
         pbspl *= sn.obswave[waveidxs]
-        denom = np.trapz(pbspl, sn.obswave[waveidxs])
+        denom = trapezoid(pbspl, sn.obswave[waveidxs])
         pbspl /= denom * HC_ERG_AA
 
-        # Store filter effective wavelength (observer and rest frame)
-        self.lambdaeff = kcordict[sn.survey][lc.filt]["lambdaeff"]
+        # Store filter effective wavelength (observer and rest frame), in float64: the filter
+        # files are float32, and NumPy 2 keeps float32 / float in float32
+        self.lambdaeff = np.float64(kcordict[sn.survey][lc.filt]["lambdaeff"])
         self.lambdaeffrest = self.lambdaeff / (1 + z)
 
         # Shape of the 2D B-spline coefficient grid (phase x wavelength)
