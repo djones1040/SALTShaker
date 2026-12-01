@@ -32,7 +32,8 @@ from saltshaker.util.readutils import (
 
 
 from scipy.special import factorial
-from scipy.interpolate import bisplev, interp1d
+from scipy.interpolate import interp1d
+from saltshaker.util.jax_bspline import jax_bisplev as bisplev
 from scipy import sparse as scisparse
 from saltshaker.util.bsplinebasis import bsplinebasis, tensorproductnonzeros
 from saltshaker.util.sparseutils import bcoofromdense, bcoofromnonzeros
@@ -77,10 +78,49 @@ def setmasscorrection(dataobj, sn, residsobj):
 
 def correctedcomponents(dataobj, pars):
     """Model component coefficients, including the host-mass correction when it is on."""
+    if dataobj.surface_type == 1:
+        return dataobj._expand_tt_components(pars.components)
     if pars.masscorr.size == 0:
         return pars.components
     return jnp.asarray(pars.components).at[: pars.masscorr.shape[0]].add(
         masscorrection(dataobj.massweights, pars.masscorr, *dataobj.masscorrbases))
+
+
+def _expand_tt_components_impl(components, tt_core_sizes, host_logmass, tt_mass_knots):
+    """Expand TT core parameters to full B-spline coefficient vectors.
+
+    For each component, unpacks TT cores from the flat parameter vector
+    and computes core_phase @ [mass_matrix @] core_wave to produce
+    a full (n_phase * n_wave) coefficient vector compatible with pcderivsparse.
+
+    This is JAX-differentiable — gradients flow through the matrix products.
+    """
+    from saltshaker.training.tt_surfaces import jax_params_to_tt_cores, _interp_mass_core
+    expanded = []
+    for i in range(components.shape[0]):
+        comp_params = components[i]
+        sizes = tt_core_sizes[i]
+        core_p, core_w, core_m = jax_params_to_tt_cores(comp_params, sizes)
+        if core_m is not None and tt_mass_knots is not None:
+            mass_matrix = _interp_mass_core(
+                core_m, host_logmass, jnp.array(tt_mass_knots))
+            expanded.append((core_p @ mass_matrix @ core_w).ravel())
+        else:
+            expanded.append((core_p @ core_w).ravel())
+    return jnp.stack(expanded)
+
+
+def settt(dataobj, sn, residsobj):
+    """Attach the TT surface configuration and the SN's host mass used by the TT mass axis."""
+    # surface_type is an int (0=bspline, 1=tt) for JAX compatibility
+    dataobj.surface_type = 1 if getattr(residsobj, 'surface_type', 'bspline') == 'tt' else 0
+    # Missing masses take the TT mass axis's default
+    hostlogmass = getattr(sn, 'hostlogmass', np.nan)
+    dataobj.host_logmass = float(hostlogmass) if np.isfinite(hostlogmass) else 10.0
+    # TT config at class level (same for all SNe, avoids JAX vmap issues)
+    cls = type(dataobj)
+    cls._tt_core_sizes = getattr(residsobj, 'tt_core_sizes', None)
+    cls._tt_mass_knots = getattr(residsobj, 'tt_mass_knots', None)
 
 
 def __anyinnonzeroareaforsplinebasis__(
@@ -530,6 +570,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "padding",
         "massweights",
         "masscorrbases",
+        "host_logmass",
     ] + __indexattributes__
     __staticattributes__ = [
         "preintegratebasis",
@@ -538,7 +579,11 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "errorgridshape",
         "uniqueid",
         "colorlawfunction",
+        "surface_type",
     ]
+    # TT attributes stored outside __slots__ to avoid JAX vmap serialization.
+    _tt_core_sizes = None
+    _tt_mass_knots = None
 
     __slots__ = __dynamicattributes__ + __staticattributes__
 
@@ -561,6 +606,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "padding",
         "uniqueid",
         "massweights",
+        "host_logmass",
     }
 
     def __init__(self, sn, lc, residsobj, kcordict, padding=0):
@@ -599,6 +645,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         # Boolean mask: True for padded elements, False for real data
         self.ipad = np.arange(len(lc) + padding) >= len(lc)
         self.uniqueid = f"{sn.snid}_{lc.filt}"
+        settt(self, sn, residsobj)
 
         #######################################################################
         # SECTION 2: Filter passband setup for synthetic photometry
@@ -620,8 +667,9 @@ class modeledtraininglightcurve(modeledtrainingdata):
         denom = np.trapz(pbspl, sn.obswave[waveidxs])
         pbspl /= denom * HC_ERG_AA
 
-        # Store filter effective wavelength (observer and rest frame)
-        self.lambdaeff = kcordict[sn.survey][lc.filt]["lambdaeff"]
+        # Store filter effective wavelength (observer and rest frame), in float64: the filter
+        # files are float32, and NumPy 2 keeps float32 / float in float32
+        self.lambdaeff = np.float64(kcordict[sn.survey][lc.filt]["lambdaeff"])
         self.lambdaeffrest = self.lambdaeff / (1 + z)
 
         # Shape of the 2D B-spline coefficient grid (phase x wavelength)
@@ -680,7 +728,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         self.wavebasisoffset = np.flatnonzero(waveidxs)[0]
 
         # Determine which basis functions have non-zero support at our phases/wavelengths
-        inds = np.array(range(residsobj.im0.size))
+        inds = np.array(range(getattr(residsobj, 'n_bspline_coeffs', residsobj.im0.size)))
         # Convert linear index to 2D (phase, wave) indices
         phaseind, waveind = inds // (
             residsobj.waveknotloc.size - residsobj.bsorder - 1
@@ -730,7 +778,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
             # Keep the wavelength axis for the color law: shape (n_obs, n_wavelength, n_basis)
             self.pcderivsparse = bcoofromnonzeros(
                 *tensorproductnonzeros(phasesplines, wavesplines, isrelevant),
-                (clippedphase.size + padding, wave.size, residsobj.im0.size))
+                (clippedphase.size + padding, wave.size, getattr(residsobj, 'n_bspline_coeffs', residsobj.im0.size)))
 
         #######################################################################
         # SECTION 5: Error model setup
@@ -824,6 +872,12 @@ class modeledtraininglightcurve(modeledtrainingdata):
     def __len__(self):
         """Return the number of photometric observations (including padding)."""
         return self.fluxcal.size
+
+    def _expand_tt_components(self, components):
+        cls = type(self)
+        return _expand_tt_components_impl(
+            components, cls._tt_core_sizes, self.host_logmass, cls._tt_mass_knots)
+
 
     def modelflux(self, pars):
         """
@@ -1119,6 +1173,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "spectralsuppression",
         "massweights",
         "masscorrbases",
+        "host_logmass",
     ]
     __staticattributes__ = [
         "padding",
@@ -1127,8 +1182,13 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "uniqueid",
         "colorlawfunction",
         "n_specrecal",
+        "surface_type",
     ] + __indexattributes__
     __slots__ = __dynamicattributes__ + __staticattributes__
+
+    # TT config at class level (same for all SNe)
+    _tt_core_sizes = None
+    _tt_mass_knots = None
 
     __ismapped__ = {
         "ix0",
@@ -1151,6 +1211,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "padding",
         "uniqueid",
         "n_specrecal",
+        "host_logmass",
     }
 
     def __init__(self, sn, spectrum, k, residsobj, padding=0):
@@ -1201,6 +1262,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         # Boolean mask: True for padded elements, False for real data
         self.ipad = np.arange(len(spectrum) + padding) >= len(spectrum)
         self.uniqueid = f"{sn.snid}_{k}"
+        settt(self, sn, residsobj)
 
         # Spectral suppression factor: down-weights spectra relative to photometry
         # to balance their contributions to the total chi-squared
@@ -1230,7 +1292,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         wave = self.restwavelength
 
         # Determine which basis functions have non-zero support at this phase/wavelength
-        inds = np.array(range(residsobj.im0.size))
+        inds = np.array(range(getattr(residsobj, 'n_bspline_coeffs', residsobj.im0.size)))
         # Convert linear index to 2D (phase, wave) indices
         phaseind, waveind = inds // (
             residsobj.waveknotloc.size - residsobj.bsorder - 1
@@ -1256,7 +1318,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         # Shape (n_wavelength, n_basis) after dropping the single phase axis; padding rows stay empty
         values, indices = tensorproductnonzeros(phasesplines, wavesplines, isrelevant)
         self.pcderivsparse = bcoofromnonzeros(
-            values, indices[:, 1:], (spectrum.wavelength.size + padding, residsobj.im0.size))
+            values, indices[:, 1:], (spectrum.wavelength.size + padding, getattr(residsobj, 'n_bspline_coeffs', residsobj.im0.size)))
 
         #######################################################################
         # SECTION 3: Spectral recalibration setup
@@ -1370,6 +1432,12 @@ class modeledtrainingspectrum(modeledtrainingdata):
     def __len__(self):
         """Return the number of spectral wavelength bins (including padding)."""
         return self.flux.size
+
+    def _expand_tt_components(self, components):
+        cls = type(self)
+        return _expand_tt_components_impl(
+            components, cls._tt_core_sizes, self.host_logmass, cls._tt_mass_knots)
+
 
     def recalcolordeviation(self, pars):
         """

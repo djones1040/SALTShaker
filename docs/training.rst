@@ -138,6 +138,10 @@ error_snake_wave_binsize       1200              spacing in Angstroms for the SA
 use_snpca_knots                False             if true, use the knot locations from the SALT2 training.  Legacy option, only used if :code:`splineknotspacingmethod` is not set
 splineknotspacingmethod        not set           spacing of model knots: :code:`uniform`, :code:`snpca` (SALT2 training locations), or :code:`adaptive` (wavelength knots follow the density of the spectra, with :code:`wavesplineres` as the smallest spacing)
 adaptive_waveknots_tuning      1                 for adaptive knots, high values give ~ uniform spacing, low values reduce resolution where spectra are not present
+surface_type                   bspline           surface parameterization: ``bspline`` (default) or ``tt`` (Tensor Train). See :doc:`tt_surfaces` for details.
+tt_rank                        5                 TT decomposition rank (only used when ``surface_type = tt``)
+tt_mass_bins                   0                 number of host-mass grid points for TT mass dimension (0 = disabled)
+tt_mass_range                  7.0,12.0          log10(M★/M☉) range for the mass grid
 
 [priors]                                         key is the name of a decorator in :code:`training/priors.py`; value determines the (semi-arbitrary) width of each prior
 x1mean                         0.1               mean x1 = 0

@@ -104,6 +104,7 @@ are given in :ref:`pipeline`.
    configuration
    data
    training
+   tt_surfaces
    validation
    simulation
    pipeline
