@@ -204,6 +204,8 @@ class rpropwithbacktracking(salttrainingoptimizer):
             learningrates[idx]=1e-2
         # Host-mass corrections start at zero and are fractions of M0
         learningrates[self.saltobj.imasscorr.flatten()]=1e-3
+        # Trained bases of the correction start orthonormal
+        learningrates[self.saltobj.imasscorrbasis]=1e-3
         learningrates[self.saltobj.isurverrfloor]=1e-2
         #Check that all parameters get an initial guess
         try:
