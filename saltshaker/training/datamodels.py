@@ -34,7 +34,10 @@ from saltshaker.util.readutils import (
 from scipy.special import factorial
 from scipy.interpolate import bisplev, interp1d
 from scipy import sparse as scisparse
+from saltshaker.util.bsplinebasis import bsplinebasis, tensorproductnonzeros
+from saltshaker.util.sparseutils import bcoofromdense, bcoofromnonzeros
 import numpy as np
+from scipy.integrate import trapezoid
 
 from jax import numpy as jnp
 import jax
@@ -45,6 +48,8 @@ from jax.tree_util import register_pytree_node_class
 
 from functools import partial
 from saltshaker.util.jaxoptions import jaxoptions, sparsejaxoptions
+from saltshaker.util.specrecal import specrecalbasis
+from saltshaker.training.masscorrection import masscorrection, trainedmassbases
 
 import extinction
 import warnings
@@ -60,6 +65,28 @@ from sncosmo.constants import HC_ERG_AA, MODEL_BANDFLUX_SPACING
 recalmax = 20
 
 _SCALE_FACTOR = 1e-12
+
+
+def setmasscorrection(dataobj, sn, residsobj):
+    """Attach the host-mass correction's parameter indices, bases and the SN's mass-knot weights."""
+    dataobj.imasscorr = residsobj.imasscorr
+    dataobj.imasscorrbasis = residsobj.imasscorrbasis
+    # A tuple, so batching does not mistake the bases' leading axes for the batch axis: the
+    # fixed bases, or what trainedmassbases needs besides the basis parameters
+    dataobj.masscorrbases = residsobj.masscorrconstants
+    dataobj.massweights = (np.zeros(0) if residsobj.massknotweights is None
+                           else residsobj.massknotweights[sn.snid])
+
+
+def correctedcomponents(dataobj, pars):
+    """Model component coefficients, including the host-mass correction when it is on."""
+    if pars.masscorr.size == 0:
+        return pars.components
+    bases = dataobj.masscorrbases
+    if pars.masscorrbasis.size:
+        bases = trainedmassbases(pars.masscorrbasis, *bases)
+    return jnp.asarray(pars.components).at[: pars.masscorr.shape[0]].add(
+        masscorrection(dataobj.massweights, pars.masscorr, *bases))
 
 
 def __anyinnonzeroareaforsplinebasis__(
@@ -213,12 +240,18 @@ class SALTparameters:
         Model error surface coefficients.
     modelcorrs : ndarray
         Model correlation surface coefficients.
+    masscorr : ndarray
+        Host-mass correction coefficients for each component (see masscorrection.py).
+    masscorrbasis : ndarray
+        The host-mass correction's phase and wavelength bases, when they are trained.
     """
 
     __slots__ = [
         "x0",
         "coordinates",
         "components",
+        "masscorr",
+        "masscorrbasis",
         "c",
         "CL",
         "modelcorrs",
@@ -483,6 +516,8 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "ic",
         "icoordinates",
         "icomponents",
+        "imasscorr",
+        "imasscorrbasis",
         "imodelcorrs",
         "imodelerrs",
         "iclscat",
@@ -501,7 +536,10 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "varianceprefactor",
         "clscatderivs",
         "wavebasis",
+        "wavebasisoffset",
         "padding",
+        "massweights",
+        "masscorrbases",
     ] + __indexattributes__
     __staticattributes__ = [
         "preintegratebasis",
@@ -529,8 +567,10 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "pcderivsparse",
         "varianceprefactor",
         "clscatderivs",
+        "wavebasisoffset",
         "padding",
         "uniqueid",
+        "massweights",
     }
 
     def __init__(self, sn, lc, residsobj, kcordict, padding=0):
@@ -587,11 +627,12 @@ class modeledtraininglightcurve(modeledtrainingdata):
         # Multiply by wavelength (photon counting) and normalize
         # Division by HC_ERG_AA converts from energy to photon flux
         pbspl *= sn.obswave[waveidxs]
-        denom = np.trapz(pbspl, sn.obswave[waveidxs])
+        denom = trapezoid(pbspl, sn.obswave[waveidxs])
         pbspl /= denom * HC_ERG_AA
 
-        # Store filter effective wavelength (observer and rest frame)
-        self.lambdaeff = kcordict[sn.survey][lc.filt]["lambdaeff"]
+        # Store filter effective wavelength (observer and rest frame), in float64: the filter
+        # files are float32, and NumPy 2 keeps float32 / float in float32
+        self.lambdaeff = np.float64(kcordict[sn.survey][lc.filt]["lambdaeff"])
         self.lambdaeffrest = self.lambdaeff / (1 + z)
 
         # Shape of the 2D B-spline coefficient grid (phase x wavelength)
@@ -608,6 +649,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         #######################################################################
         self.icoordinates = sn.icoordinates  # x1, xhost indices for this SN
         self.icomponents = residsobj.icomponents  # M0, M1 component indices
+        setmasscorrection(self, sn, residsobj)
 
         self.iCL = residsobj.iCL  # Color law coefficient indices
         self.ix0 = sn.ix0  # Amplitude parameter index
@@ -645,9 +687,10 @@ class modeledtraininglightcurve(modeledtrainingdata):
         fluxfactor = residsobj.fluxfactor[sn.survey][lc.filt]  # Zeropoint correction
 
         wave = residsobj.wave[waveidxs]
+        # Index of wave[0] in residsobj.wave, which is the wavebasis when the passband is not preintegrated
+        self.wavebasisoffset = np.flatnonzero(waveidxs)[0]
 
         # Determine which basis functions have non-zero support at our phases/wavelengths
-        # This optimization avoids evaluating basis functions that contribute nothing
         inds = np.array(range(residsobj.im0.size))
         # Convert linear index to 2D (phase, wave) indices
         phaseind, waveind = inds // (
@@ -663,18 +706,8 @@ class modeledtraininglightcurve(modeledtrainingdata):
             wave.min() <= residsobj.waveknotloc[waveind + residsobj.bsorder + 1]
         )
 
-        # Only evaluate basis functions that overlap in both phase AND wavelength
+        # Only keep basis functions that overlap in both phase AND wavelength
         isrelevant = inphase & inwave
-
-        # Evaluate each relevant B-spline basis function on the (phase, wavelength) grid
-        # derivInterp[phase_idx, wave_idx, basis_idx] = basis function value
-        derivInterp = np.zeros((clippedphase.size, waveidxs.sum(), residsobj.im0.size))
-        for i in np.where(isrelevant)[0]:
-            derivInterp[:, :, i] = bisplev(
-                clippedphase, wave,
-                (residsobj.phaseknotloc, residsobj.waveknotloc,
-                 np.arange(residsobj.im0.size) == i,  # Unit vector for basis i
-                 residsobj.bsorder, residsobj.bsorder))
 
         # Combine passband with MW extinction and flux scaling factors
         # This is the "effective passband" that converts flux to counts
@@ -687,39 +720,28 @@ class modeledtraininglightcurve(modeledtrainingdata):
             / (1 + z)  # K-correction: (1+z) for flux density transformation
         )
 
-        # Convolve each basis function with the passband for each observation
-        splinebasisconvolutions = []
-        for pdx in range(len(lc)):
-            # Handle late-time photometry beyond model phase range
-            # Extrapolate assuming linear magnitude decline
-            if self.phase[pdx] > sn.obsphase.max():
-                decayFactor = 10 ** (-0.4 * residsobj.extrapolateDecline
-                                     * (self.phase[pdx] - sn.obsphase.max()))
-            else:
-                decayFactor = 1
+        # Late-time photometry beyond the model phase range follows a linear magnitude decline
+        decayfactor = 10 ** (-0.4 * residsobj.extrapolateDecline
+                             * np.maximum(self.phase - sn.obsphase.max(), 0))
 
-            if self.preintegratebasis:
-                # Preintegrate: dot product integrates over wavelength
-                # Result is vector of length n_basis
-                splinebasisconvolutions += [
-                    decayFactor * (np.dot(derivInterp[pdx, :, :].T, reddenedpassband))
-                ]
-            else:
-                # Keep wavelength dimension for later color law application
-                # Result is matrix of shape (n_wavelength, n_basis)
-                splinebasisconvolutions += [
-                    decayFactor
-                    * (derivInterp[pdx, :, :] * reddenedpassband[:, np.newaxis])
-                ]
-
-        # Store as sparse matrix for efficient JAX operations
-        # Add zero rows for padding elements
-        self.pcderivsparse = sparse.BCOO.fromdense(
-            np.stack(
-                splinebasisconvolutions
-                + [np.zeros(splinebasisconvolutions[-1].shape)] * padding
-            )
-        )
+        # The 2D basis is a product of phase and wavelength bases, so the decay and the
+        # passband weight them separately; padding rows stay empty
+        phasesplines = (bsplinebasis(clippedphase, residsobj.phaseknotloc, residsobj.bsorder)
+                        * decayfactor[:, np.newaxis])
+        wavesplines = (bsplinebasis(wave, residsobj.waveknotloc, residsobj.bsorder)
+                       * reddenedpassband[:, np.newaxis])
+        if self.preintegratebasis:
+            # Integrate over the passband: shape (n_obs, n_basis)
+            splinebasisconvolutions = (phasesplines[:, :, np.newaxis]
+                                       * wavesplines.sum(axis=0)).reshape(clippedphase.size, -1)
+            splinebasisconvolutions[:, ~isrelevant] = 0
+            self.pcderivsparse = bcoofromdense(np.concatenate(
+                (splinebasisconvolutions, np.zeros((padding, splinebasisconvolutions.shape[1])))))
+        else:
+            # Keep the wavelength axis for the color law: shape (n_obs, n_wavelength, n_basis)
+            self.pcderivsparse = bcoofromnonzeros(
+                *tensorproductnonzeros(phasesplines, wavesplines, isrelevant),
+                (clippedphase.size + padding, wave.size, residsobj.im0.size))
 
         #######################################################################
         # SECTION 5: Error model setup
@@ -783,7 +805,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
                     (residsobj.errphaseknotloc, residsobj.errwaveknotloc,
                      np.arange(residsobj.imodelerr0.size) == i,
                      residsobj.errbsorder, residsobj.errbsorder))
-            self.errordesignmat = sparse.BCOO.fromdense(
+            self.errordesignmat = bcoofromdense(
                 np.concatenate((derivInterp, np.zeros((padding, residsobj.imodelerr0.size)))))
 
         #######################################################################
@@ -838,7 +860,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         # coordinates = [1, x1, x2, ..., xhost] for combining model components
         coordinates = jnp.concatenate((jnp.ones(1), pars.coordinates))
 
-        fluxcoeffs = jnp.dot(coordinates, pars.components) * pars.x0
+        fluxcoeffs = jnp.dot(coordinates, correctedcomponents(self, pars)) * pars.x0
         # Evaluate color law at the wavelength basis centers
         colorlaw = sum(
             [
@@ -856,6 +878,11 @@ class modeledtraininglightcurve(modeledtrainingdata):
             # Multiply spline bases by flux coefficients
             return jnp.clip(self.pcderivsparse @ fluxcoeffsreddened, 0, None)
         else:
+            # Color law on this light curve's wavelengths; batching may pad the wavelength
+            # axis past them, where the basis is zero
+            nwave = self.pcderivsparse.shape[1]
+            colorexp = jnp.take(colorexp, self.wavebasisoffset + jnp.arange(nwave),
+                                mode="fill", fill_value=0)
             # Integrate basis functions over wavelength and sum over flux coefficients
             return jnp.clip((self.pcderivsparse @ fluxcoeffs) @ colorexp, 0, None)
 
@@ -1081,6 +1108,8 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "ix0",
         "ispcrcl",
         "icomponents",
+        "imasscorr",
+        "imasscorrbasis",
         "icoordinates",
         "ipad",
         "iCL",
@@ -1100,6 +1129,8 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "errordesignmat",
         "pcderivsparse",
         "spectralsuppression",
+        "massweights",
+        "masscorrbases",
     ]
     __staticattributes__ = [
         "padding",
@@ -1120,10 +1151,16 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "phase",
         "flux",
         "fluxerr",
+        "wavelength",
         "restwavelength",
         "recaltermderivs",
         "pcderivsparse",
         "errordesignmat",
+        "massweights",
+        # Per-spectrum (redshift, MW extinction, padding zeros); if unmapped,
+        # every spectrum in a batch would use the first spectrum's prefactor
+        "varianceprefactor",
+        "padding",
         "uniqueid",
         "n_specrecal",
     }
@@ -1164,7 +1201,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
 
         # Spectrum-specific amplitude parameter (allows independent flux scaling)
         self.ix0 = np.where(residsobj.parlist == f"specx0_{sn.snid}_{k}")[0][0]
-        # Spectral recalibration polynomial coefficients for this spectrum
+        # Spectral recalibration coefficients for this spectrum
         self.ispcrcl = np.where(residsobj.parlist == f"specrecal_{sn.snid}_{k}")[0]
 
         # Shape of the 2D B-spline coefficient grid
@@ -1191,6 +1228,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         self.ic = sn.ic
         self.colorlawfunction = residsobj.colorlawfunction
         self.icomponents = residsobj.icomponents
+        setmasscorrection(self, sn, residsobj)
         self.icoordinates = sn.icoordinates
 
         # Evaluate MW extinction at observed wavelengths
@@ -1221,46 +1259,31 @@ class modeledtrainingspectrum(modeledtrainingdata):
 
         isrelevant = inphase & inwave
 
-        # Evaluate each relevant basis function at all wavelengths
-        # derivInterp[wave_idx, basis_idx] = basis function value
-        derivInterp = np.zeros((spectrum.wavelength.size, residsobj.im0.size))
-        for i in np.where(isrelevant)[0]:
-            derivInterp[:, i] = bisplev(
-                spectrum.phase, self.restwavelength,
-                (residsobj.phaseknotloc, residsobj.waveknotloc,
-                 np.arange(residsobj.im0.size) == i,  # Unit vector for basis i
-                 residsobj.bsorder, residsobj.bsorder))
+        # Basis functions at this phase, and at each wavelength scaled by MW extinction,
+        # the scale factor and (1+z)
+        phasesplines = bsplinebasis(spectrum.phase, residsobj.phaseknotloc, residsobj.bsorder)
+        wavesplines = (bsplinebasis(self.restwavelength, residsobj.waveknotloc, residsobj.bsorder)
+                       * (_SCALE_FACTOR / (1 + z) * mwextcurve)[:, np.newaxis])
 
-        # Apply MW extinction and flux scaling
-        # Scale factor and (1+z) handle unit conversions
-        derivInterp = (
-            derivInterp * (_SCALE_FACTOR / (1 + z) * mwextcurve)[:, np.newaxis]
-        )
-
-        # Store as sparse matrix, add zero rows for padding
-        self.pcderivsparse = sparse.BCOO.fromdense(
-            np.concatenate((derivInterp, np.zeros((padding, residsobj.im0.size))))
-        )
+        # Shape (n_wavelength, n_basis) after dropping the single phase axis; padding rows stay empty
+        values, indices = tensorproductnonzeros(phasesplines, wavesplines, isrelevant)
+        self.pcderivsparse = bcoofromnonzeros(
+            values, indices[:, 1:], (spectrum.wavelength.size + padding, residsobj.im0.size))
 
         #######################################################################
-        # SECTION 3: Spectral recalibration polynomial setup
+        # SECTION 3: Spectral recalibration setup
         # Recalibration absorbs flux calibration errors in observed spectra
-        # using a polynomial in wavelength: exp(sum_i c_i * ((λ-λ_mean)/scale)^i / i!)
+        # using exp(sum_i c_i * f_i(λ)), see specrecalbasis for the functions f_i
         #######################################################################
-        # Powers for polynomial expansion (highest power first for stability)
-        pow = self.ispcrcl.size - np.arange(self.ispcrcl.size)
-        # Normalized wavelength coordinate centered on spectrum mean
-        recalCoord = (
-            self.wavelength - np.mean(self.wavelength)
-        ) / residsobj.specrange_wavescale_specrecal
-
-        # Build polynomial basis matrix: row i is basis evaluated at wavelength i
-        # Division by factorial gives Taylor series coefficients
-        self.recaltermderivs = (
-            (recalCoord)[:, np.newaxis] ** (pow)[np.newaxis, :]
-        ) / factorial(pow)[np.newaxis, :]
+        # Row i of the basis matrix is the basis evaluated at wavelength i
+        self.recaltermderivs = specrecalbasis(
+            self.wavelength,
+            self.ispcrcl.size,
+            residsobj.specrecalmethod,
+            residsobj.specrange_wavescale_specrecal,
+        )
         # Add zero rows for padding
-        self.recaltermderivs = np.concatenate((self.recaltermderivs, np.zeros((padding, pow.size))))
+        self.recaltermderivs = np.concatenate((self.recaltermderivs, np.zeros((padding, self.ispcrcl.size))))
 
         #######################################################################
         # SECTION 4: Error model setup
@@ -1325,7 +1348,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
                     (residsobj.errphaseknotloc, residsobj.errwaveknotloc,
                      np.arange(residsobj.imodelerr0.size) == i,
                      residsobj.errbsorder, residsobj.errbsorder))
-            self.errordesignmat = sparse.BCOO.fromdense(
+            self.errordesignmat = bcoofromdense(
                 np.concatenate((derivInterp, np.zeros((padding, residsobj.imodelerr0.size)))))
 
         #######################################################################
@@ -1360,6 +1383,49 @@ class modeledtrainingspectrum(modeledtrainingdata):
         """Return the number of spectral wavelength bins (including padding)."""
         return self.flux.size
 
+    def recalcolordeviation(self, pars):
+        """
+        Compute the deviation of the recalibration term from the color law.
+
+        Recalibrated spectra use the recalibration term in place of the color
+        law in modelflux, so the term is compared to the log of the color law.
+        The polynomial has no constant term and is zero at the mean wavelength,
+        with the overall scale set by the spectrum's own x0, so the color law is
+        taken relative to its value at that wavelength. Spectra without
+        recalibration apply the color law directly, so their term is compared
+        to zero.
+
+        Parameters
+        ----------
+        pars : ndarray or SALTparameters
+            Model parameters.
+
+        Returns
+        -------
+        jnp.ndarray
+            Difference of the terms in log flux at each wavelength bin, zero
+            for padded bins.
+        """
+        if not isinstance(pars, SALTparameters):
+            pars = SALTparameters(self, pars)
+
+        def logcolorexp(wave):
+            colorlaw = sum(
+                [
+                    fun(c, cl, wave)
+                    for fun, c, cl in zip(self.colorlawfunction, pars.c, pars.CL)
+                ]
+            )
+            return -0.4 * jnp.log(10.0) * colorlaw
+
+        recalterm = jnp.dot(self.recaltermderivs, pars.spcrcl)
+        meanwave = jnp.mean(self.restwavelength, where=~self.ipad, keepdims=True)
+        # Padded bins have no wavelength, using the mean gives them a target of 0
+        wave = jnp.where(self.ipad, meanwave, self.restwavelength)
+        # Gradients are stopped so that spectra do not constrain the color or color law
+        target = jax.lax.stop_gradient(logcolorexp(wave) - logcolorexp(meanwave))
+        return recalterm - jnp.where(self.n_specrecal == 0, 0.0, target)
+
     def modelflux(self, pars):
         """
         Compute predicted model flux for this spectrum.
@@ -1384,7 +1450,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         # Define recalibration factor
         coeffs = pars.spcrcl
         coordinates = jnp.concatenate((jnp.ones(1), pars.coordinates))
-        components = pars.components
+        components = correctedcomponents(self, pars)
 
         recalterm = jnp.dot(self.recaltermderivs, coeffs)
         recalterm = jnp.clip(recalterm, -recalmax, recalmax)

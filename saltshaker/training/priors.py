@@ -22,7 +22,7 @@ Notes
 Available priors include:
 - Population priors: x1mean, x1std, colormean, colorstretchcorr
 - Model priors: m0prior, m1prior, peakprior
-- Recalibration priors: recalprior
+- Recalibration priors: recalprior, recalcolorprior
 - Boundary priors: bounded parameter constraints
 """
 import numpy as np
@@ -33,6 +33,10 @@ from jax.experimental import sparse
 
 from functools import partial
 from saltshaker.util.jaxoptions import jaxoptions
+from saltshaker.util import batching
+from saltshaker.training import datamodels
+from saltshaker.util.bsplinebasis import tensorbsplinebasis
+from saltshaker.util.sparseutils import bcoofromdense
 
 from inspect import signature
 
@@ -139,6 +143,15 @@ class SALTPriors:
         
         self.priors={ key: partial(__priors__[key],self) for key in __priors__}
         self.nongaussianpriors={ key: partial(__nongaussianpriors__[key],self) for key in __nongaussianpriors__}
+        thinning=4
+        self.batchedrecalterms=batching.batchedmodelfunctions(
+            lambda spectrum,pars: spectrum.recaltermderivs[::thinning,:] @ pars.spcrcl,
+            self.batchedspecdata, datamodels.modeledtrainingspectrum, flatten=True
+        )
+        self.batchedrecaldeviations=batching.batchedmodelfunctions(
+            lambda spectrum,pars: spectrum.recalcolordeviation(pars)[::thinning],
+            self.batchedspecdata, datamodels.modeledtrainingspectrum, flatten=True
+        )
         if len(self.usePriors) != len(self.priorWidths):
             raise RuntimeError('length of priors does not equal length of prior widths!')
 
@@ -161,49 +174,28 @@ class SALTPriors:
         self.isbounded=np.where(~np.isinf(widths))[0]
         self.parameterbounds= lower[self.isbounded],upper[self.isbounded],widths[self.isbounded]
      
-        m0Bderivjac= np.zeros(self.im0.size)
         passbandColorExp = self.kcordict['default']['Bpbspl']
         intmult = (self.wave[1]-self.wave[0])*self.fluxfactor['default']['B']
-        for i in range(self.im0.size):
-            waverange=self.waveknotloc[[i%(self.waveknotloc.size-self.bsorder-1),i%(self.waveknotloc.size-self.bsorder-1)+self.bsorder+1]]
-            phaserange=self.phaseknotloc[[i//(self.waveknotloc.size-self.bsorder-1),i//(self.waveknotloc.size-self.bsorder-1)+self.bsorder+1]]
-            #Check if this filter is inside values affected by changes in knot i
-            minlam=np.min(self.kcordict['default']['Bwave'][self.kcordict['default']['Btp'] > 0.01])
-            maxlam=np.max(self.kcordict['default']['Bwave'][self.kcordict['default']['Btp'] > 0.01])
+        # B-band weights per basis function: zero unless phase 0 is in its support,
+        # and integrated only over wavelengths strictly inside its support
+        phaseind, waveind = np.divmod(np.arange(self.im0.size), self.waveknotloc.size-self.bsorder-1)
+        atpeak = (self.phaseknotloc[phaseind] <= 0) & (0 <= self.phaseknotloc[phaseind+self.bsorder+1])
+        inbounds = ((self.wave[:, np.newaxis] > self.waveknotloc[waveind])
+                    & (self.wave[:, np.newaxis] < self.waveknotloc[waveind+self.bsorder+1]))
+        bandweights = passbandColorExp[:, np.newaxis] * inbounds * atpeak
 
-            if waverange[0] > maxlam or waverange[1] < minlam:
-                pass
-            if (0>=phaserange[0] ) & (0<=phaserange[1]):
-                #Bisplev with only this knot set to one, all others zero, modulated by passband and color law, multiplied by flux factor, scale factor, dwave, redshift, and x0
-                #Integrate only over wavelengths within the relevant range
-                inbounds=(self.wave>waverange[0]) & (self.wave<waverange[1])
-                derivInterp = bisplev(np.array([0]),self.wave[inbounds],(self.phaseknotloc,self.waveknotloc,np.arange(self.im0.size)==i,self.bsorder,self.bsorder),dx=1) 
-                m0Bderivjac[i] = np.sum( passbandColorExp[inbounds] * derivInterp)*intmult 
-        self.__peakpriorderiv__=sparse.BCOO.fromdense(m0Bderivjac)
-   
-        fluxDeriv= np.zeros(self.im0.size)
-        for i in range(self.im0.size):
-            waverange=self.waveknotloc[[i%(self.waveknotloc.size-self.bsorder-1),i%(self.waveknotloc.size-self.bsorder-1)+self.bsorder+1]]
-            phaserange=self.phaseknotloc[[i//(self.waveknotloc.size-self.bsorder-1),i//(self.waveknotloc.size-self.bsorder-1)+self.bsorder+1]]
-            #Check if this filter is inside values affected by changes in knot i
-            minlam=np.min(self.kcordict['default']['Bwave'][self.kcordict['default']['Btp'] > 0.01])
-            maxlam=np.max(self.kcordict['default']['Bwave'][self.kcordict['default']['Btp'] > 0.01])
-            if waverange[0] > maxlam or waverange[1] < minlam:
-                pass
-            if (0>=phaserange[0] ) & (0<=phaserange[1]):
-                #Bisplev with only this knot set to one, all others zero, modulated by passband and color law, multiplied by flux factor, scale factor, dwave, redshift, and x0
-                #Integrate only over wavelengths within the relevant range
-                inbounds=(self.wave>waverange[0]) & (self.wave<waverange[1])
-                derivInterp = bisplev(np.array([0]),self.wave[inbounds],(self.phaseknotloc,self.waveknotloc,np.arange(self.im0.size)==i,self.bsorder,self.bsorder))
-                fluxDeriv[i] = np.sum( passbandColorExp[inbounds] * derivInterp)*intmult 
-        self.__maximumlightpcderiv__=sparse.BCOO.fromdense(fluxDeriv)
+        peakbasis = tensorbsplinebasis([0], self.wave, self.phaseknotloc, self.waveknotloc, self.bsorder, dx=1)[0]
+        m0Bderivjac = (bandweights * peakbasis).sum(axis=0) * intmult
+        self.__peakpriorderiv__=bcoofromdense(m0Bderivjac)
 
+        peakbasis = tensorbsplinebasis([0], self.wave, self.phaseknotloc, self.waveknotloc, self.bsorder)[0]
+        fluxDeriv = (bandweights * peakbasis).sum(axis=0) * intmult
+        self.__maximumlightpcderiv__=bcoofromdense(fluxDeriv)
 
         thinning=4
-        jacobian=np.zeros((2*self.wave[::thinning].size,self.im0.size))
-        for i in range(self.im0.size):
-            jacobian[:,i] = bisplev(self.phase[:2],self.wave[::thinning],(self.phaseknotloc,self.waveknotloc,np.arange(self.im0.size)==i,self.bsorder,self.bsorder)).flatten()
-        self.__initialphasepcderiv__=sparse.BCOO.fromdense(jacobian)
+        jacobian = tensorbsplinebasis(self.phase[:2], self.wave[::thinning], self.phaseknotloc,
+                                      self.waveknotloc, self.bsorder).reshape(-1, self.im0.size)
+        self.__initialphasepcderiv__=bcoofromdense(jacobian)
         
         
         self.__componentderivs__=SALTResidsObj.componentderiv
@@ -351,20 +343,32 @@ class SALTPriors:
         """host component should have zero flux at t=0 in the B band.  Not sure if needed"""
         return self.__maximumlightpcderiv__ @ x[self.imhost] / (self.bstdflux* width)
 
+    def masscorrperknot(self,x):
+        """Host-mass correction coordinates, shape (n_components, n_knots, n_subspace), in units of M0"""
+        later=x[self.imasscorr].reshape(self.imasscorr.shape[0],len(self.masscorrection_knots)-1,-1)
+        return jnp.concatenate([jnp.zeros_like(later[:,:1]),later],axis=1)
+
+    @prior
+    def masscorrsmooth(self,width,x):
+        """The host-mass correction changes linearly with log mass; width is in units of M0 per dex squared"""
+        if not self.imasscorr.size: return jnp.zeros(0)
+        slopes=jnp.diff(self.masscorrperknot(x),axis=1)/np.diff(self.masscorrection_knots)[np.newaxis,:,np.newaxis]
+        return jnp.diff(slopes,axis=1).flatten()/width
+
     
     @prior
     def recalprior(self,width,x):
         """Prior on all spectral recalibration"""
-        residuals=[]
-        thinning=4
-        for snid,sn in self.datadict.items():
-            for k,spectrum in sn.specdata.items():
+        if len(self.batchedspecdata)==0:
+            return np.array([])
+        return self.batchedrecalterms(x)/width
 
-                coeffs=x[spectrum.ispcrcl]
-                recalterm=spectrum.recaltermderivs[::thinning,:] @ coeffs
-
-                residuals+=[(recalterm/width)]
-        return jnp.concatenate(residuals) if len(residuals)>0 else np.array([])
+    @prior
+    def recalcolorprior(self,width,x):
+        """Prior on the deviation of all spectral recalibration from the color law"""
+        if len(self.batchedspecdata)==0:
+            return np.array([])
+        return self.batchedrecaldeviations(x)/width
     
     @prior
     def m0positiveprior(self,width,x):
@@ -409,7 +413,7 @@ class SALTPriors:
         return self.__initialphasepcderiv__ @ x[self.im1]/width
     @nongaussianprior
     def surverrfloorprior(self,width,x):
-        """Prior such that at early times there is no flux"""
+        """Prior on survey-specific error floors, with a gamma distribution to enforce positivity"""
         return   jax.scipy.stats.gamma.logpdf(x[self.isurverrfloor],2,scale=width)
                    
         
