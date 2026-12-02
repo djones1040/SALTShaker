@@ -35,6 +35,8 @@ from saltshaker.training import colorlaw
 
 from saltshaker.training.priors import SALTPriors, __priors__, __nongaussianpriors__
 from saltshaker.training.constraints import SALTconstraints
+from saltshaker.training.masscorrection import (
+    masscorrection, masscorrectionresult, populationmassdistribution, sampleknotweights)
 
 from saltshaker.config.configparsing import *
 
@@ -58,6 +60,8 @@ from scipy.interpolate import (
     RegularGridInterpolator,
     RectBivariateSpline,
 )
+from saltshaker.util.bsplinebasis import bsplinebasis, tensorbsplinebasis, tensorproductnonzeros
+from saltshaker.util.sparseutils import bcoofromnonzeros
 from scipy.integrate import trapezoid as trapz
 from scipy import linalg
 from scipy import sparse as scisparse
@@ -117,7 +121,9 @@ interactive = sys.stdout.isatty()
 
 saltconfiguration = namedtuple(
     "saltconfiguration",
-    ["parlist", "phaseknotloc", "waveknotloc", "errphaseknotloc", "errwaveknotloc"],
+    ["parlist", "phaseknotloc", "waveknotloc", "errphaseknotloc", "errwaveknotloc",
+     "masscorrphasebasis", "masscorrwavebasis", "masscorrsubspace"],
+    defaults=(None, None, None),
 )
 
 salttrainingresult = namedtuple(
@@ -140,7 +146,9 @@ salttrainingresult = namedtuple(
         "clpars",
         "clscat",
         "snparams",
+        "masscorrection",
     ],
+    defaults=(None,),
 )
 
 
@@ -353,6 +361,28 @@ class SALTResids:
         # Pre-compute parameter index arrays for efficient slicing
         self.set_param_indices()
 
+        # Each SN's interpolation weights on the host-mass knots of the mass correction
+        if self.masscorrection_rank:
+            if self.host_component:
+                raise NotImplementedError("the host-mass correction cannot be combined with host_component")
+            if len(self.masscorrection_knots) < 2:
+                raise ValueError("the host-mass correction needs at least two masscorrection_knots")
+            snids = list(self.datadict)
+            logmasses = [self.datadict[sn].hostlogmass for sn in snids]
+            logmasserrs = [self.datadict[sn].hostlogmasserr for sn in snids]
+            # (mean, spread) of the sample's log masses
+            self.masspopulation = populationmassdistribution(logmasses, logmasserrs)
+            weights = sampleknotweights(logmasses, logmasserrs, self.masscorrection_knots,
+                                        self.masspopulation)
+            # Relative to the sample average, so the correction averages to zero over the training
+            # sample and the components describe the average SN
+            self.meanmassknotweights = weights.mean(axis=0)
+            self.massknotweights = dict(zip(snids, weights - self.meanmassknotweights))
+            log.info(f"host-mass correction of rank {self.masscorrection_rank}: "
+                     f"{sum(np.isfinite(self.datadict[sn].hostlogmass) for sn in snids)} of {len(snids)} SNe have masses")
+        else:
+            self.massknotweights = None
+
         # ===== Phase/wavelength grid setup =====
         # Internal grids for model evaluation (higher resolution)
         self.phase = np.linspace(
@@ -413,7 +443,7 @@ class SALTResids:
                 )
                 self.bbandpbspl *= self.wave[self.bbandoverlap]
                 self.bbandpbspl /= (
-                    np.trapz(self.bbandpbspl, self.wave[self.bbandoverlap]) * HC_ERG_AA
+                    trapz(self.bbandpbspl, self.wave[self.bbandoverlap]) * HC_ERG_AA
                 )
                 self.stdmag[survey]["B"] = synphot(
                     self.kcordict[survey]["primarywave"],
@@ -487,7 +517,7 @@ class SALTResids:
         pbspl = np.interp(self.wave, filtwave, filttrans, left=0, right=0)
 
         pbspl *= self.wave
-        denom = np.trapz(pbspl, self.wave)
+        denom = trapz(pbspl, self.wave)
         pbspl /= denom * HC_ERG_AA
         self.kcordict["default"]["Bpbspl"] = pbspl
         self.kcordict["default"]["dwave"] = self.wave[1] - self.wave[0]
@@ -499,7 +529,7 @@ class SALTResids:
         pbspl = np.interp(self.wave, filtwave, filttrans, left=0, right=0)
 
         pbspl *= self.wave
-        denom = np.trapz(pbspl, self.wave)
+        denom = trapz(pbspl, self.wave)
         pbspl /= denom * HC_ERG_AA
         self.kcordict["default"]["Vpbspl"] = pbspl
 
@@ -540,40 +570,27 @@ class SALTResids:
         ) / 2
 
         self.regularizationscalemin = 40
-        basisfunctions = [
-            bisplev(self.phase, self.wave,
-                    (self.phaseknotloc, self.waveknotloc,
-                     np.arange(self.im0.size) == i * (self.waveBins[0].size),
-                     self.bsorder, self.bsorder))
-            for i in range(self.phaseBins[0].size)]
-        self.phaseBinCenters = np.array(
-            [(self.phase[:, np.newaxis] * x).sum() / x.sum() for x in basisfunctions])
-        basisfunctions = [
-            bisplev(self.phase, self.wave,
-                    (self.phaseknotloc, self.waveknotloc,
-                     np.arange(self.im0.size) == i, self.bsorder, self.bsorder))
-            for i in range(self.waveBins[0].size)]
+        # Bin centers are the basis-weighted mean phase / wavelength of each 1D basis function
+        phasesplines = bsplinebasis(self.phase, self.phaseknotloc, self.bsorder)
+        self.phaseBinCenters = (self.phase @ phasesplines) / phasesplines.sum(axis=0)
+        wavesplines = bsplinebasis(self.wave, self.waveknotloc, self.bsorder)
+        self.waveBinCenters = (self.wave @ wavesplines) / wavesplines.sum(axis=0)
 
-        self.waveBinCenters = np.array(
-            [(self.wave[np.newaxis, :] * x).sum() / x.sum() for x in basisfunctions]
-        )
-
-        # Find the basis functions evaluated at the centers of the basis functions for use in the regularization derivatives
-        regularizationDerivs = [
-            np.zeros((self.phaseRegularizationPoints.size * self.waveRegularizationPoints.size,
-                      self.im0.size))
-            for i in range(4)
-        ]
-        for i in range(len(self.im0)):
-            for j, derivs in enumerate([(0, 0), (1, 0), (0, 1), (1, 1)]):
-                if self.bsorder == 0:
-                    continue
-                regularizationDerivs[j][:, i] = bisplev(
-                    self.phaseRegularizationPoints, self.waveRegularizationPoints,
-                    (self.phaseknotloc, self.waveknotloc, np.arange(self.im0.size) == i,
-                     self.bsorder, self.bsorder),
-                    dx=derivs[0], dy=derivs[1]).flatten()
-        regularizationDerivs = map(sparse.BCOO.fromdense, regularizationDerivs)
+        # Find the basis functions evaluated at the centers of the basis functions for use in the regularization derivatives;
+        # rows run over phase points, then wavelength points
+        nregwave = self.waveRegularizationPoints.size
+        regularizationDerivs = []
+        for dx, dy in [(0, 0), (1, 0), (0, 1), (1, 1)]:
+            if self.bsorder == 0:
+                values, indices = np.zeros(0), np.zeros((0, 3), dtype=int)
+            else:
+                values, indices = tensorproductnonzeros(
+                    bsplinebasis(self.phaseRegularizationPoints, self.phaseknotloc, self.bsorder, dx),
+                    bsplinebasis(self.waveRegularizationPoints, self.waveknotloc, self.bsorder, dy))
+            rows = indices[:, 0] * nregwave + indices[:, 1]
+            regularizationDerivs.append(bcoofromnonzeros(
+                values, np.stack([rows, indices[:, 2]], axis=-1),
+                (self.phaseRegularizationPoints.size * nregwave, self.im0.size)))
         (
             self.componentderiv,
             self.dcompdphasederiv,
@@ -774,6 +791,7 @@ class SALTResids:
 
             self.shardbatchedphotdata = batchshards(self.shardphotobs, "phot")
             self.shardbatchedspecdata = batchshards(self.shardspecobs, "spec")
+
 
             if self.trainingcachefile:
                 log.info(
@@ -1240,14 +1258,22 @@ class SALTResids:
             "trainingparams",
             "n_min_specrecal",
             type=int,
-            help="Minimum order of spectral recalibration polynomials (default=%(default)s)",
+            help="Minimum order of spectral recalibration (default=%(default)s)",
         )
         successful = successful & wrapaddingargument(
             config,
             "trainingparams",
             "n_max_specrecal",
             type=int,
-            help="Maximum order of spectral recalibration polynomials (default=%(default)s)",
+            help="Maximum order of spectral recalibration (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainingparams",
+            "specrecalmethod",
+            type=str,
+            default="polynomial",
+            help="basis of the spectral recalibration: polynomial or quadraticspline (default=%(default)s)",
         )
         successful = successful & wrapaddingargument(
             config,
@@ -1472,7 +1498,40 @@ class SALTResids:
             "modelparams",
             "use_snpca_knots",
             type=boolean_string,
-            help="if set, define model on SNPCA knots (default=%(default)s)",
+            help="if set, define model on SNPCA knots; legacy option used if splineknotspacingmethod is unset (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "splineknotspacingmethod",
+            type=str,
+            default="",
+            help="spacing of model spline knots: uniform, snpca, or adaptive, which spaces wavelength knots according to the density of the spectra (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "adaptive_waveknots_tuning",
+            type=float,
+            default=1.0,
+            help="for adaptive knots, high values give ~ uniform spacing, low values reduce resolution where spectra are not present (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "masscorrection_rank",
+            type=int,
+            default=0,
+            help="rank of the host-mass-dependent correction to each model component; 0 turns it off (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "masscorrection_knots",
+            type=float,
+            nargs="+",
+            default="8.5,9.5,10.5,11.5",
+            help="log10 host stellar masses at which the mass correction is defined (default=%(default)s)",
         )
 
         successful = successful & wrapaddingargument(
@@ -1701,6 +1760,11 @@ class SALTResids:
         if self.host_component:
             self.icomponents += [self.imhost]
         self.icomponents = np.array(self.icomponents)
+        # Shape (n_components, n_knots * n_subspace), with zero width when the correction is off
+        self.imasscorr = np.array(
+            [np.where(self.parlist == f"masscorr{i}")[0] for i in range(self.n_components)],
+            dtype=int,
+        )
         self.iclscat_0, self.iclscat_poly = np.array([], dtype="int"), np.array(
             [], dtype="int"
         )
@@ -2323,20 +2387,18 @@ class SALTResids:
 
         for chunkindex in iterable:
 
-            spline_derivs = np.empty(
-                [
-                    self.phaseout.size,
-                    min(self.waveout.size - chunkindex, chunksize),
-                    self.im0.size,
-                ]
-            )
-            for i in range(self.im0.size):
-                if self.bsorder == 0:
-                    continue
-                spline_derivs[:, :, i] = bisplev(
+            if self.bsorder == 0:
+                spline_derivs = np.zeros(
+                    [
+                        self.phaseout.size,
+                        min(self.waveout.size - chunkindex, chunksize),
+                        self.im0.size,
+                    ]
+                )
+            else:
+                spline_derivs = tensorbsplinebasis(
                     self.phaseout, self.waveout[chunkindex : chunkindex + chunksize],
-                    (self.phaseknotloc, self.waveknotloc, np.arange(self.im0.size) == i,
-                     self.bsorder, self.bsorder))
+                    self.phaseknotloc, self.waveknotloc, self.bsorder)
             spline2d = scisparse.csr_matrix(spline_derivs.reshape(-1, self.im0.size))
 
             # Smooth things a bit, since this is supposed to be for broadband photometry
@@ -2461,7 +2523,7 @@ class SALTResids:
                         name
                         if not ((name == "c0") and (len(self.n_colorpars) == 1))
                         else "c"
-                    ): X[self.parlist == "_".join([name, sn])][0]
+                    ): Xfinal[self.parlist == "_".join([name, sn])][0]
                     for name in (
                         [f"x{i}" for i in range(self.n_components)]
                         + ([f"c{i}" for i in range(len(self.n_colorpars))])
@@ -2469,7 +2531,28 @@ class SALTResids:
                 }
                 for sn in self.datadict
             },
+            masscorrection=None if self.massknotweights is None else masscorrectionresult(
+                knots=np.array(self.masscorrection_knots),
+                population=np.array(self.masspopulation),
+                phasebasis=self.masscorrphasebasis,
+                wavebasis=self.masscorrwavebasis,
+                subspace=self.masscorrsubspace,
+                surfaces=self.massknotsurfaces(
+                    Xfinal, evaluatePhase=self.phaseout, evaluateWave=self.waveout),
+            ),
         )
+
+    def massknotsurfaces(self, x, evaluatePhase=None, evaluateWave=None):
+        """Flux surfaces of the model components at each host-mass knot, shape (n_knots, n_components, n_phase, n_wave)"""
+        surfaces = []
+        for weights in np.eye(len(self.masscorrection_knots)) - self.meanmassknotweights:
+            xknot = np.array(x, dtype=float)
+            delta = np.asarray(masscorrection(weights, xknot[self.imasscorr], self.masscorrphasebasis,
+                                              self.masscorrwavebasis, self.masscorrsubspace))
+            for i in range(self.n_components):
+                xknot[self.icomponents[i]] += delta[i]
+            surfaces.append(self.SALTModel(xknot, evaluatePhase, evaluateWave))
+        return np.array(surfaces)
 
     def SALTModel(self, x, evaluatePhase=None, evaluateWave=None):
         """Returns flux surfaces of SALT model"""
@@ -2791,10 +2874,30 @@ class SALTResids:
             plt.savefig(output, dpi=288)
         plt.clf()
 
+<<<<<<< HEAD
     # ===== Regularization =====
     # The unweighted* functions return arrays of shape (n grid points, n components)
     # that include the bin-count normalization and neff weighting but no
     # regularization strength; regularizationresids applies sqrt(lambda).
+=======
+    def regularizedsurfaces(self, x):
+        """
+        Coefficients of the components, then of the host-mass correction at each knot.
+
+        The gradient regularizations apply to all of them, relative to the components'
+        fluxes, so the correction is smooth where data are sparse.
+        """
+        surfaces = [x[self.icomponents]]
+        if self.imasscorr.size:
+            for weights in np.eye(len(self.masscorrection_knots)) - self.meanmassknotweights:
+                surfaces.append(masscorrection(weights, x[self.imasscorr], self.masscorrphasebasis,
+                                               self.masscorrwavebasis, self.masscorrsubspace))
+        return surfaces
+
+    def dyadicRegularization(self, x, neff):
+        """
+        Compute dyadic (cross-derivative) regularization penalty.
+>>>>>>> upstream/main
 
     def _regularizationdenominator(self, fluxes):
         if self.regularizationScaleMethod == "clippedflux":
@@ -2836,16 +2939,56 @@ class SALTResids:
         """Phase-gradient regularization without its strength."""
         coeffs = x[self.icomponents]
         fluxes = self.componentderiv @ coeffs.T
+<<<<<<< HEAD
         denominator = self._regularizationdenominator(fluxes)
         dfluxdphase = self.dcompdphasederiv @ coeffs.T
         return (
             dfluxdphase / denominator / neff[:, np.newaxis]
         ) / jnp.sqrt(self._regularizationbincount)
+=======
+        if self.regularizationScaleMethod == "clippedflux":
+            denominator = jnp.clip(jnp.abs(fluxes), 0.004, None)
+        elif self.regularizationScaleMethod == "fixed":
+            denominator = 1
+        else:
+            raise ValueError(
+                "Unknown regularization scale method %s"
+                % self.regularizationScaleMethod
+            )
+
+        normalization = jnp.sqrt(
+            self.regulargradientphase
+            * self.relativeregularizationweights
+            / ((self.waveBins[0].size - 1) * (self.phaseBins[0].size - 1))
+        )
+        return jnp.concatenate([
+            (
+                normalization[np.newaxis, :]
+                * ((self.dcompdphasederiv @ surface.T) / denominator / neff[:, np.newaxis])
+            ).flatten()
+            for surface in self.regularizedsurfaces(x)
+        ])
+
+    def waveGradientRegularization(self, x, neff):
+        """
+        Compute wavelength gradient regularization penalty.
+
+        Penalizes rapid variations in the model surface along the wavelength
+        axis, weighted by the effective number of observations.
+
+        Parameters
+        ----------
+        x : ndarray
+            Current parameter values.
+        neff : ndarray
+            Effective number of observations at each grid point.
+>>>>>>> upstream/main
 
     def unweightedwavegradientregularization(self, x, neff):
         """Wavelength-gradient regularization without its strength."""
         coeffs = x[self.icomponents]
         fluxes = self.componentderiv @ coeffs.T
+<<<<<<< HEAD
         denominator = self._regularizationdenominator(fluxes)
         dfluxdwave = self.dcompdwavederiv @ coeffs.T
         ncomponents = len(self.icomponents)
@@ -2922,6 +3065,43 @@ class SALTResids:
             jnp.sqrt(regweights.term("wave"))[np.newaxis, :]
             * self.unweightedwavegradientregularization(x, neff)
         ).flatten()
+=======
+        if self.regularizationScaleMethod == "clippedflux":
+            denominator = jnp.clip(jnp.abs(fluxes), 0.004, None)
+        elif self.regularizationScaleMethod == "fixed":
+            denominator = 1
+        else:
+            raise ValueError(
+                "Unknown regularization scale method %s"
+                % self.regularizationScaleMethod
+            )
+        normalization = jnp.sqrt(
+            self.regulargradientwave
+            * self.relativeregularizationweights
+            / ((self.waveBins[0].size - 1) * (self.phaseBins[0].size - 1))
+        )
+
+        def residuals(surface):
+            dfluxdwave = (
+                (self.dcompdwavederiv @ surface.T).reshape(
+                    self.phaseRegularizationPoints.size,
+                    self.waveRegularizationPoints.size,
+                    2,
+                )
+                * (
+                    (self.waveRegularizationPoints / self.waveRegularizationPoints.max())
+                    ** self.waveregularizationreweighting
+                )[np.newaxis, :, np.newaxis]
+            ).reshape(
+                self.phaseRegularizationPoints.size * self.waveRegularizationPoints.size, 2
+            )
+            return (
+                normalization[np.newaxis, :]
+                * (dfluxdwave / denominator / neff[:, np.newaxis])
+            ).flatten()
+
+        return jnp.concatenate([residuals(surface) for surface in self.regularizedsurfaces(x)])
+>>>>>>> upstream/main
 
 
 def fourierRegularization(self, x, neff):

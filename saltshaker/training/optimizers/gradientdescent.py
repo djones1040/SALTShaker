@@ -50,6 +50,7 @@ class rpropwithbacktracking(salttrainingoptimizer):
         for x in self.configoptionnames:
      	    self.__dict__[x]=getattr(options,x)
         self.outputdir=options.outputdir
+        self.write_large_outputs=options.write_large_outputs
         assert(0<self.searchsize<1)
         assert(0<self.searchtolerance<1)
         assert(0<self.etaminus<1)
@@ -203,6 +204,8 @@ class rpropwithbacktracking(salttrainingoptimizer):
         #The rest of the parameters are mostly dimensionless coeffs of O(1)
         for idx in [self.saltobj.iCL,self.saltobj.ispcrcl_coeffs,self.saltobj.iclscat,self.saltobj.imodelcorr]:
             learningrates[idx]=1e-2
+        # Host-mass corrections start at zero and are fractions of M0
+        learningrates[self.saltobj.imasscorr.flatten()]=1e-3
         learningrates[self.saltobj.isurverrfloor]=1e-2
         #Check that all parameters get an initial guess
         try:
@@ -277,6 +280,7 @@ class rpropwithbacktracking(salttrainingoptimizer):
         
         X, Xprev,loss,sign= initvals,initvals, np.inf,np.zeros(initvals.size)
         rates=jnp.array(rates)
+        lasttrial,trialrequested=-np.inf,False
 
         def iteration(X, Xprev,loss,sign,rates):
             #Proposes a new value based on sign of gradient
@@ -302,11 +306,12 @@ class rpropwithbacktracking(salttrainingoptimizer):
             return Xnew, X, newloss,newsign, newgrad,newrates
             
         for i in range(niter):
-            if i%20 == 19:
+            if i%20 == 19 or trialrequested:
                 trials=[( reinitialized,*iteration(X, Xprev,loss,sign, rateguess)) for reinitialized,rateguess in [(False,rates), (True,iFit*self.initializelearningrates(X)*1e-2)]]
                 log.debug('Experimenting with reinitialization')                
                 reinitialized,X,Xprev,loss,sign,grad,rates = min(trials,key=lambda x: self.lossfunction(x[1],**kwargs) )
                 if reinitialized: log.debug('Reinitialized learning rates')
+                lasttrial,trialrequested=i,False
             else:
                 X,Xprev,loss,sign,grad,rates = iteration(X, Xprev,loss,sign,rates)
                 
@@ -319,10 +324,11 @@ class rpropwithbacktracking(salttrainingoptimizer):
             if i==0:
                 log.debug(f'First iteration took {time.time()-starttime:1f} seconds')
             else:
+                noprogress=False
                 if len(self.losshistory)> numconvergence+10:
                     convergencecriterion= np.abs(self.losshistory[-numconvergence] - loss)
-                    if np.isnan(loss) or np.all( np.array(self.losshistory[-numconvergence*2+1:]) > self.losshistory[-numconvergence*2] ):
-                    
+                    noprogress= np.all( np.array(self.losshistory[-numconvergence*2+1:]) > self.losshistory[-numconvergence*2] )
+                    if np.isnan(loss) or noprogress:
                         convergencecriterion=0
                 else:
                     convergencecriterion=np.inf
@@ -336,10 +342,20 @@ class rpropwithbacktracking(salttrainingoptimizer):
                 log.debug(outtext)
                 
                 if i> numconvergence+100:
-                    if np.all(convergencecriterion< self.convergencetolerance):
+                    # Collapsed learning rates also stall the loss. A loss within tolerance counts only once
+                    # the losses it compares include the step after a reinitialization trial, and a lack of
+                    # improvement only once that trial has had numconvergence iterations to make progress
+                    sincetrial= i-lasttrial
+                    stalled= np.abs(self.losshistory[-numconvergence] - loss)< self.convergencetolerance
+                    withintolerance= stalled and 0<sincetrial<numconvergence
+                    noimprovement= noprogress and numconvergence<=sincetrial<2*numconvergence
+                    if np.isnan(loss) or withintolerance or noimprovement:
                         sys.stdout.write('\n')
                         log.info('Convergence achieved')
                         break
+                    trialrequested= (stalled and sincetrial>=numconvergence) or (noprogress and sincetrial>=2*numconvergence)
+                    if trialrequested:
+                        log.debug('Loss stalled; trying reinitialized learning rates before accepting convergence')
 
             if in_ipynb:
                 if i==0: continue
@@ -359,8 +375,9 @@ class rpropwithbacktracking(salttrainingoptimizer):
             log.info('Optimizer encountered iteration limit')
         final= startlen+np.argmin( self.losshistory[startlen:])
         X,loss=self.Xhistory[final],self.losshistory[final]
-        with open(path.join(self.outputdir,'gradienthistory.pickle'),'wb') as file:
-            pickle.dump((self.Xhistory,self.losshistory),file)
+        if self.write_large_outputs:
+            with open(path.join(self.outputdir,'gradienthistory.pickle'),'wb') as file:
+                pickle.dump((self.Xhistory,self.losshistory),file)
         return X,loss,rates.at[rates==0].set(initrates[rates==0])
         
 

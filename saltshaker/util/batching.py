@@ -24,9 +24,6 @@ import jax
 from jax import numpy as jnp
 from jax.experimental import sparse
 import numpy as np
-import pickle
-import glob
-import os
 
 from scipy import optimize, stats
 
@@ -95,18 +92,20 @@ def stackbcoo(mats):
     Parameters
     ----------
     mats : list of jax.experimental.sparse.BCOO
-        Arrays of identical shape, each with n_batch=0 and n_dense=0.
+        Arrays of the same number of dimensions, each with n_batch=0 and
+        n_dense=0. Each is zero-padded to the largest size along every axis.
 
     Returns
     -------
     jax.experimental.sparse.BCOO
-        Array with n_batch=1, and shape (len(mats), *mats[0].shape).
+        Array with n_batch=1, and shape (len(mats), *shape), where shape is the
+        largest size along each axis.
     """
-    shape = mats[0].shape
-    if any(x.shape != shape for x in mats):
+    if len({x.ndim for x in mats}) > 1:
         raise ValueError(
-            f"Sparse arrays in a batch must have matching shapes: {[x.shape for x in mats]}"
+            f"Sparse arrays in a batch must have the same number of dimensions: {[x.shape for x in mats]}"
         )
+    shape = tuple(int(n) for n in np.max([x.shape for x in mats], axis=0))
     nse = max(x.nse for x in mats)
     data = np.zeros((len(mats), nse), dtype=mats[0].data.dtype)
     # Unused entries take out-of-bounds indices, matching JAX's convention for padding
@@ -120,7 +119,7 @@ def stackbcoo(mats):
     return sparse.BCOO((data, indices), shape=(len(mats), *shape))
 
 
-def batchdatabysize(data, outdir=None, prefix="", cache_to_disk=False):
+def batchdatabysize(data):
     """Given a set of data, divide them into batches each of a fixed size,
     for easy use with jax's batching methods. Quantities that are marked as
     'mapped' by their objects will be turned into arrays, otherwise the values
@@ -130,13 +129,6 @@ def batchdatabysize(data, outdir=None, prefix="", cache_to_disk=False):
     ----------
     data : list
         List of modeledtrainingdata objects to batch.
-    outdir : str, optional
-        Output directory for disk caching. Required if cache_to_disk is True.
-    prefix : str
-        Prefix for cache file names (e.g. 'phot', 'spec').
-    cache_to_disk : bool
-        If True, serialize batches to disk to reduce memory usage.
-        Useful for older JAX versions with memory issues.
     """
     batcheddata = {}
 
@@ -196,24 +188,8 @@ def batchdatabysize(data, outdir=None, prefix="", cache_to_disk=False):
                     # Ensures dimensionality is correct
                     yield np.atleast_1d(np.stack(vals, axis=0))
 
-    if cache_to_disk:
-        # Serialize batches to disk and read back to reduce memory footprint
-        # Clean up stale cache files from previous runs
-        for stale in glob.glob(f"{outdir}/caching_{prefix}_*.pkl"):
-            os.remove(stale)
-        for i, x in enumerate(batcheddata.values()):
-            try:
-                jax.clear_caches()
-            except:
-                pass
-            with open(f"{outdir}/caching_{prefix}_{i}.pkl", "wb") as fout:
-                pickle.dump({"data": list(repackforvmap(x))}, fout)
-        for cachefile in sorted(glob.glob(f"{outdir}/caching_{prefix}_*.pkl")):
-            with open(cachefile, "rb") as fin:
-                yield pickle.load(fin)["data"]
-    else:
-        for x in batcheddata.values():
-            yield list(repackforvmap(x))
+    for x in batcheddata.values():
+        yield list(repackforvmap(x))
 
 
 def walkargumenttree(x, targetsize, ncalls=0):
@@ -315,8 +291,12 @@ def batchedmodelfunctions(function, batcheddata, dtype, flatten=False, sum=False
                     except:
                         pass
 
+            # JAX maps only numeric arrays, so string fields such as uniqueid stay out of the call
+            numeric = [not (hasattr(y, "dtype") and y.dtype.kind in "US") for y in batch]
+            batch = type(batch)(y if keep else None for y, keep in zip(batch, numeric))
             inaxes = (
-                [(0 if (x in dtype.__ismapped__) else None) for x in dtype.__slots__],
+                [(0 if (x in dtype.__ismapped__ and keep) else None)
+                 for x, keep in zip(dtype.__slots__, numeric)],
                 newpars.mappingaxes,
                 *walkargumenttree(newargs, targetsize),
             )

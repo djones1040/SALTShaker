@@ -1,0 +1,132 @@
+2026-12-01 16:03:46,372 - DEBUG - SN 2005M has no supernova spectra
+2026-12-01 16:03:46,499 - DEBUG - SN 2006bh has no supernova spectra
+2026-12-01 16:03:46,876 - DEBUG - SN 2006lu has no supernova spectra
+2026-12-01 16:03:46,878 - DEBUG - SN 2006py has no supernova spectra
+2026-12-01 16:03:46,881 - DEBUG - SN 2008bq has no supernova spectra
+2026-12-01 16:03:46,885 - DEBUG - SN 2008gp has no supernova spectra
+2026-12-01 16:03:46,885 - INFO - read in 13 SNe, 0 SNe were not read
+2026-12-01 16:03:46,885 - INFO - reading data files took 1.7
+2026-12-01 16:03:46,885 - INFO - kcor file kcor_CSPDR3.fits does not exist.   Checking /home/keneanumba/SALTShaker/saltshaker/data/kcor
+2026-12-01 16:03:46,912 - INFO - No calibration shift file provided, continuing
+2026-12-01 16:03:52,441 - WARNING - SN 2006et not found in SN par list testdata/test_pars.LIST
+2026-12-01 16:04:05,477 - INFO - Divided 13 SNe into 3 shards (1 validation: (2,), fold 0) using strata ['specrichness']
+2026-12-01 16:04:05,487 - WARNING - Regularization is being applied to the entire phase/wavelength space: consider lowering neffmax (currently 1.00e-01)
+2026-12-01 16:04:05,532 - INFO - Separating photometric data into 5 batches, at a space efficiency of 85%
+2026-12-01 16:04:05,589 - INFO - Separating spectroscopic data into 2 batches, at a space efficiency of 96%
+2026-12-01 16:04:05,589 - INFO - Calculating cached quantities
+2026-12-01 16:04:05,589 - INFO - Precomputing filters
+2026-12-01 16:04:32,751 - INFO - Batching data
+2026-12-01 16:04:32,842 - INFO - Constructing batched methods
+2026-12-01 16:04:33,613 - INFO - Time required to calculate cached quantities 28.0s
+2026-12-01 16:05:28,820 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:05:28,821 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:05:32,267 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:05:32,267 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:00,730 - INFO - Divided 13 SNe into 3 shards (1 validation: (1,), fold 1) using strata ['specrichness']
+2026-12-01 16:06:00,748 - WARNING - Regularization is being applied to the entire phase/wavelength space: consider lowering neffmax (currently 1.00e-01)
+2026-12-01 16:06:00,791 - INFO - Separating photometric data into 5 batches, at a space efficiency of 85%
+2026-12-01 16:06:00,850 - INFO - Separating spectroscopic data into 2 batches, at a space efficiency of 96%
+2026-12-01 16:06:00,850 - INFO - Calculating cached quantities
+2026-12-01 16:06:00,850 - INFO - Reusing precomputed quantities and batches of another SALTResids
+2026-12-01 16:06:00,851 - INFO - Constructing batched methods
+2026-12-01 16:06:01,565 - INFO - Time required to calculate cached quantities 0.7s
+2026-12-01 16:06:01,869 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:06:01,869 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:05,233 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:05,361 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:08,207 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:08,294 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:10,862 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:11,068 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:06:11,070 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:11,174 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:06:11,175 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:11,175 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:06:15,714 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:15,900 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:06:15,900 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:15,991 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:06:15,992 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:15,992 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:06:20,617 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:06:20,618 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:20,871 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:20,945 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:31,429 - INFO - Number of parameters fit this round: 5132
+2026-12-01 16:06:31,907 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:06:31,908 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:06:32,847 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:06:32,920 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:07:02,082 - DEBUG - Entering two way backtracking with initial loss 2.7e+09, termination criterion 2.4e+06, and initial diff 3.9e+06
+2026-12-01 16:07:02,197 - DEBUG - final gamma factor 12
+2026-12-01 16:07:02,198 - DEBUG - First iteration took 30.768075 seconds
+2026-12-01 16:07:02,268 - DEBUG - Entering two way backtracking with initial loss 2.7e+09, termination criterion 2.1e+07, and initial diff 3.4e+07
+2026-12-01 16:07:02,318 - DEBUG - final gamma factor 12
+2026-12-01 16:07:03,993 - DEBUG - Iteration 1 , function evaluations 18, convergence criterion inf, last diff 2.9e+07, gradient magnitude 5.2e+19, rates magnitude 2.6e+24
+2026-12-01 16:07:04,061 - DEBUG - Entering two way backtracking with initial loss 2.4e+09, termination criterion 1.6e+08, and initial diff 2.4e+08
+2026-12-01 16:07:04,106 - DEBUG - final gamma factor 7.4
+2026-12-01 16:07:04,114 - DEBUG - Iteration 2 , function evaluations 26, convergence criterion inf, last diff 2.3e+08, gradient magnitude 4.5e+19, rates magnitude 7.3e+25
+2026-12-01 16:07:04,115 - INFO - Optimizer encountered iteration limit
+2026-12-01 16:07:05,528 - INFO - Refit: re-centered, training loss 1.66371e+09 -> 1.66367e+09
+2026-12-01 16:07:29,251 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:07:29,251 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:07:29,865 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,070 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,423 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,694 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,694 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,830 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,830 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:07:30,830 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:07:57,011 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:07:57,011 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:05,421 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:05,549 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:12,444 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:12,726 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:12,726 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:12,866 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:08:12,867 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:12,867 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:08:23,907 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:23,907 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,151 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,231 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,396 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,552 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,553 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,630 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,631 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:24,631 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:08:45,053 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:45,054 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:46,622 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:46,623 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:48,941 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:48,992 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:50,228 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:50,298 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:52,148 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:52,244 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:52,245 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:52,291 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:08:52,291 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:52,291 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:08:53,945 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:54,092 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:54,092 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:54,166 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:08:54,167 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:54,167 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:08:58,091 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:08:59,751 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:08:59,751 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:59,829 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:08:59,830 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:08:59,830 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument
+2026-12-01 16:09:04,468 - CRITICAL - Possible conflict in index mapping, ensure iclscat is declared in datamodels as a mapped argument
+2026-12-01 16:09:04,669 - CRITICAL - Possible conflict in index mapping, ensure icomponents is declared in datamodels as a mapped argument
+2026-12-01 16:09:04,670 - CRITICAL - Possible conflict in index mapping, ensure imodelerrs is declared in datamodels as a mapped argument
+2026-12-01 16:09:04,756 - CRITICAL - Possible conflict in index mapping, ensure iCL is declared in datamodels as a mapped argument
+2026-12-01 16:09:04,757 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs is declared in datamodels as a mapped argument
+2026-12-01 16:09:04,757 - CRITICAL - Possible conflict in index mapping, ensure imodelcorrs_coordinds is declared in datamodels as a mapped argument

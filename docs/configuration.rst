@@ -59,6 +59,9 @@ Input Files
      - path
      - Initial SN parameters from a SALT fit. Columns: SNID,
        zHelio, x0, x1, c, FITPROB. The FITPROB column is used for quality cuts.
+       Optional HOST_LOGMASS and HOST_LOGMASS_ERR columns give host-galaxy
+       log10 stellar masses, which take precedence over the HOSTGAL_LOGMASS
+       key in the data file headers.
    * - ``specrecallist``
      - path
      - *Deprecated.* Initial spectral recalibration parameters. No longer recommended.
@@ -97,6 +100,10 @@ Output Files
    * - ``yamloutputfile``
      - path
      - File for YAML summary of the training process for use by SNANA. Default: ``/dev/null``.
+   * - ``write_large_outputs``
+     - bool
+     - Write the optimizer histories (``gradienthistory.pickle``, ``gaussnewtonhistory.pickle``)
+       and ``parametercovariance.npy`` to the output directory. These can be hundreds of MB. Default: False.
    * - ``trainingcachefile``
      - path
      - Cache file for pre-processed training data. If exists, loads cached data;
@@ -164,11 +171,13 @@ Model Initialization
    * - ``resume_from_outputdir``
      - path
      - Resume training from a previous output directory. Uses saved parameters
-       as initial values.
+       as initial values. With ``masscorrection_rank`` > 0, the correction's bases
+       and subspace are read from the previous output, and the correction starts at zero if the
+       previous training did not have one.
    * - ``resume_from_gnhistory``
      - path
      - Resume from a ``gaussnewtonhistory.pickle`` file. Useful for recovering
-       from crashes.
+       from crashes. The file is only written by runs with ``write_large_outputs`` set.
    * - ``error_dir``
      - path
      - Directory with previous error files, for use with ``use_previous_errors``.
@@ -190,6 +199,11 @@ Validation Options
      - bool
      - If True, only generate model validation plots (skip SN-by-SN plots).
        Faster and avoids occasional crashes. Default: False.
+   * - ``validation_plots``
+     - str
+     - Comma-separated validation plots to write: any of ``modelsummary`` (model surfaces, synthetic
+       photometry, parameter and data density plots, and the host-mass correction), ``lcresiduals`` (``lcfits.pdf``) and
+       ``specresiduals`` (``speccomp_*.pdf``), or ``all`` or ``none``. Default: all.
    * - ``use_previous_errors``
      - bool
      - Use error model from previous run instead of recomputing. Default: False.
@@ -449,7 +463,8 @@ gradient-based method. Set ``optimizer = rpropwithbacktracking`` in
    * - ``convergencetolerance``
      - float
      - Convergence threshold. Optimization terminates when the change in loss
-       is consistently below this value. Must be greater than 0.
+       is consistently below this value, including over a step taken with
+       reinitialized learning rates. Must be greater than 0.
    * - ``memorydebug``
      - bool
      - Enable JAX memory profiling. Writes memory profiles to the output
@@ -500,6 +515,9 @@ Spectral Recalibration
    * - ``specrange_wavescale_specrecal``
      - float
      - Wavelength scale for recalibration normalization. Default: 2500.
+   * - ``specrecalmethod``
+     - str
+     - Basis of the spectral recalibration: ``polynomial``, or ``quadraticspline`` with uniform knots across each spectrum. Default: polynomial.
    * - ``n_specrecal_per_lightcurve``
      - float
      - Add one recalibration parameter per this many photometric bands. Default: 0.5.
@@ -650,7 +668,13 @@ Interpolation
      - B-spline order for error model interpolation. Default: 0.
    * - ``use_snpca_knots``
      - bool
-     - Use knot locations from SALT2 training. Default: False.
+     - Use knot locations from SALT2 training. Legacy option, only used if ``splineknotspacingmethod`` is not set. Default: False.
+   * - ``splineknotspacingmethod``
+     - str
+     - Spacing of model knots: ``uniform``, ``snpca`` (SALT2 training locations), or ``adaptive`` (wavelength knots follow the density of the spectra, with ``wavesplineres`` as the smallest spacing). Default: not set.
+   * - ``adaptive_waveknots_tuning``
+     - float
+     - For adaptive knots, high values give approximately uniform spacing, low values reduce resolution where spectra are not present. Default: 1.
 
 Model Components
 ^^^^^^^^^^^^^^^^
@@ -676,13 +700,47 @@ Model Components
      - Number of color scatter polynomial parameters. Default: 5.
    * - ``colorlaw_function``
      - str
-     - Color law functional form. Default: colorlaw_default.
+     - Color law functional form: ``colorlaw_default`` for the SALT2 polynomial, or ``colorlaw_spline`` for a natural cubic spline with ``n_colorpars`` free knots. Default: colorlaw_default.
    * - ``error_snake_phase_binsize``
      - float
      - Phase spacing (days) for error model B-spline. Default: 6.
    * - ``error_snake_wave_binsize``
      - float
      - Wavelength spacing (Angstroms) for error model B-spline. Default: 1200.
+   * - ``masscorrection_rank``
+     - int
+     - Rank of the host-mass-dependent correction to each SED component; 0 turns it
+       off. Each component's spline coefficients become C + U W(m) V, where U and V
+       are the leading phase and wavelength singular vectors of the initial M0 and M1,
+       shared by all components, and W(m) interpolates rank x rank matrices between
+       the mass knots. Each SN's knot weights average the interpolation over its host
+       mass measurement combined with the sample's mass distribution, so SNe with
+       imprecise or missing masses follow the population. At each knot the correction
+       to every component has zero B-band flux at peak and no component along the
+       initial M1 or along the SALT2 color law times the initial M0, since changes of
+       x0, x1 and c reproduce those directions; this leaves rank x rank - 3
+       parameters per component and knot, so ranks of 3 or more are useful. Each
+       SN's knot weights are taken relative to the sample average, so the correction
+       averages to zero over the training sample and C describes the average SN. The
+       phase and wavelength gradient regularizations apply to the correction at each
+       knot as to the components. Cannot be combined with ``host_component``.
+       Default: 0.
+
+       The output's ``salt3_template_*.dat`` files hold the uncorrected components,
+       which are the sample-average model.
+       ``salt3_masscorrection.npz`` holds the bases and subspace, the mass knots, the sample's
+       mass distribution and the component surfaces at each knot.
+       ``saltshaker.training.masscorrection.writemodelatmass(outputdir, newdir,
+       logmass, logmasserr)`` writes a standard SALT3 model directory for a given
+       host mass, which any SALT3 fitter can read, and the light-curve validation
+       plots compare each SN with the model at its host mass. The model-summary
+       validation plots include ``SALTmasscomp.pdf``, which shows the sample's host
+       masses with the knots, the change in rest-frame UBVRI magnitudes with host mass
+       and phase, and the change in M0 and M1 at each knot.
+   * - ``masscorrection_knots``
+     - float list
+     - log10(M*/Msun) values at which the host-mass correction is defined; it is
+       constant beyond the end knots. Default: 8.5,9.5,10.5,11.5.
 
 
 [priors] - Prior Constraints
@@ -724,6 +782,13 @@ the value sets the prior width.
    * - ``recalprior``
      - 50
      - Prior constraining spectral recalibration magnitudes.
+   * - ``recalcolorprior``
+     - Not set
+     - Prior constraining the deviation of spectral recalibration from the color law.
+   * - ``masscorrsmooth``
+     - Not set
+     - Prior penalizing curvature of the host-mass correction with log mass. Width is
+       a fraction of M0 per dex squared.
 
 
 [bounds] - Parameter Bounds

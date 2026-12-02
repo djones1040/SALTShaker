@@ -39,6 +39,7 @@ from __future__ import print_function
 import argparse
 import configparser
 import numpy as np
+from scipy.integrate import trapezoid
 import sys
 import multiprocessing
 import pickle
@@ -57,7 +58,6 @@ from os import path
 import subprocess
 
 from scipy.interpolate import interp1d
-from scipy.special import factorial
 from scipy.linalg import lstsq
 from scipy.optimize import minimize, least_squares, differential_evolution
 
@@ -70,7 +70,7 @@ from saltshaker.util import snana, readutils
 from saltshaker.util.estimate_tpk_bazin import estimate_tpk_bazin
 from saltshaker.util.txtobj import txtobj
 from saltshaker.util.specSynPhot import getScaleForSN
-from saltshaker.util.specrecal import SpecRecal
+from saltshaker.util.specrecal import SpecRecal, specrecalbasis
 from saltshaker.util.synphot import synphot
 from saltshaker.util.example_data_utils import download_dir
 
@@ -89,8 +89,19 @@ from saltshaker.training.base import TrainSALTBase
 from saltshaker.training import saltresids
 from saltshaker.training import optimizers
 from saltshaker.training import colorlaw
+from saltshaker.training.masscorrection import (
+    MASSCORRECTIONFILE,
+    bbandpeakfunctional,
+    masscorrectionbases,
+    masscorrectionreferences,
+    masscorrectionsubspace,
+    readmasscorrection,
+    surfacesatmass,
+    writemasscorrection,
+)
 
 from saltshaker.validation import ValidateParams, datadensity
+from saltshaker.validation.masscorrectionplots import plotmasscorrection
 from saltshaker.validation import ValidateLightcurves
 from saltshaker.validation import ValidateSpectra
 from saltshaker.validation import ValidateModel
@@ -109,12 +120,42 @@ from sncosmo.constants import HC_ERG_AA
 
 _example_data_url = "https://github.com/djones1040/SALTShaker/raw/main/examples/saltshaker-latest-training.tgz"
 _flatnu = f"{init_rootdir}/flatnu.dat"
+# The SALT2 color law, which initializes the color law and defines the host-mass correction
+_SALT2COLORLAW = SALT2ColorLaw([2800.0, 7000.0], [-0.504294, 0.787691, -0.461715, 0.0815619])
 
 # validation utils
 
 import logging
 
 log = logging.getLogger(__name__)
+
+VALIDATIONPLOTS = ("modelsummary", "lcresiduals", "specresiduals")
+
+
+def parsevalidationplots(value):
+    """
+    Parse the validation_plots option into a set of plot groups.
+
+    Parameters
+    ----------
+    value : str
+        Comma-separated plot groups from VALIDATIONPLOTS, or 'all' or 'none'.
+
+    Returns
+    -------
+    set of str
+        Plot groups to write.
+    """
+    plots = {p.strip() for p in value.split(",") if p.strip()}
+    if "all" in plots:
+        return set(VALIDATIONPLOTS)
+    plots.discard("none")
+    unknown = plots - set(VALIDATIONPLOTS)
+    if unknown:
+        raise ValueError(
+            f"unknown validation_plots {sorted(unknown)}, valid options are all, none, {', '.join(VALIDATIONPLOTS)}"
+        )
+    return plots
 
 
 def _RatioToSatisfyDefinitions(phase, wave, kcordict, components):
@@ -136,7 +177,7 @@ def _RatioToSatisfyDefinitions(phase, wave, kcordict, components):
     pbspl = np.interp(wave, filtwave, filttrans, left=0, right=0)
 
     pbspl *= wave
-    denom = np.trapz(pbspl, wave)
+    denom = trapezoid(pbspl, wave)
     pbspl /= denom * HC_ERG_AA
     kcordict["default"]["Bpbspl"] = pbspl
 
@@ -281,6 +322,17 @@ class TrainSALT(TrainSALTBase):
                 % init_rootdir
             )
 
+        splineknotspacingmethod = self.options.splineknotspacingmethod
+        if not splineknotspacingmethod:
+            # legacy flag, only used if the spacing method is unset
+            splineknotspacingmethod = (
+                "snpca" if self.options.use_snpca_knots else "uniform"
+            )
+        elif self.options.use_snpca_knots and splineknotspacingmethod != "snpca":
+            log.warning(
+                f"splineknotspacingmethod={splineknotspacingmethod} overrides use_snpca_knots"
+            )
+
         # initial guesses
         init_options = {
             "phaserange": self.options.phaserange,
@@ -291,7 +343,9 @@ class TrainSALT(TrainSALTBase):
             "waveinterpres": self.options.waveinterpres,
             "normalize": True,
             "order": self.options.bsorder,
-            "use_snpca_knots": self.options.use_snpca_knots,
+            "splineknotspacingmethod": splineknotspacingmethod,
+            "datadict": datadict,
+            "adaptive_waveknots_tuning": self.options.adaptive_waveknots_tuning,
         }
 
         phase, wave, m0, m1, phaseknotloc, waveknotloc, m0knots, m1knots = init_hsiao(
@@ -336,7 +390,18 @@ class TrainSALT(TrainSALTBase):
         init_options["order"] = self.options.errbsorder
         init_options["n_colorscatpars"] = self.options.n_colorscatpars
 
-        del init_options["use_snpca_knots"]
+        if splineknotspacingmethod == "adaptive":
+            uniqueknots = np.unique(waveknotloc)
+            knotspacing = np.diff(uniqueknots)
+            log.info(
+                f"Adaptive wave knots: {uniqueknots.size} knots from {uniqueknots[0]:.1f} to {uniqueknots[-1]:.1f} angstroms, "
+                f"spacing min {knotspacing.min():.1f}, median {np.median(knotspacing):.1f}, max {knotspacing.max():.1f} angstroms"
+            )
+            log.debug(f"Adaptive wave knot locations in angstroms: {uniqueknots}")
+            log.debug(f"Adaptive wave knot spacing in angstroms: {knotspacing}")
+        del init_options["splineknotspacingmethod"]
+        del init_options["datadict"]
+        del init_options["adaptive_waveknots_tuning"]
         if self.options.initsalt2var:
             (
                 errphaseknotloc,
@@ -399,12 +464,49 @@ class TrainSALT(TrainSALTBase):
             len(errwaveknotloc) - self.options.errbsorder - 1,
         )
         n_sn = len(datadict.keys())
+
+        # Bases for the host-mass correction come from the template initialization, or from
+        # the output being resumed, where the correction parameters were fit with them
+        masscorrphasebasis, masscorrwavebasis, masscorrsubspace = None, None, None
+        if self.options.masscorrection_rank:
+            components = [m0knots.reshape(n_phaseknots, n_waveknots), m1knots.reshape(n_phaseknots, n_waveknots)]
+            masscorrphasebasis, masscorrwavebasis = masscorrectionbases(
+                components, self.options.masscorrection_rank)
+            wave = np.linspace(
+                self.options.waverange[0],
+                self.options.waverange[1],
+                int((self.options.waverange[1] - self.options.waverange[0]) / self.options.waveinterpres) + 1,
+            )
+            bbandpeak = bbandpeakfunctional(self.kcordict, phaseknotloc, waveknotloc, self.options.bsorder, wave)
+            # M0 as the initial guess sets it, with no zero or negative coefficients
+            m0start = np.where(components[0] > 0, components[0], 1e-4)
+            masscorrsubspace = masscorrectionsubspace(
+                masscorrphasebasis, masscorrwavebasis,
+                masscorrectionreferences(m0start, components[1], bbandpeak, _SALT2COLORLAW,
+                                         waveknotloc, self.options.bsorder))
+            if self.options.resume_from_outputdir and path.exists(
+                    path.join(self.options.resume_from_outputdir, MASSCORRECTIONFILE)):
+                saved = readmasscorrection(self.options.resume_from_outputdir)[0]
+                if (not np.array_equal(saved.knots, np.asarray(self.options.masscorrection_knots, dtype=float))
+                        or saved.phasebasis.shape != masscorrphasebasis.shape
+                        or saved.wavebasis.shape != masscorrwavebasis.shape
+                        or saved.subspace.shape != masscorrsubspace.shape):
+                    raise ValueError(
+                        f"the host-mass correction in {self.options.resume_from_outputdir} has different "
+                        "masscorrection_knots, masscorrection_rank or spline knots")
+                masscorrphasebasis, masscorrwavebasis, masscorrsubspace = (
+                    saved.phasebasis, saved.wavebasis, saved.subspace)
+
         parlist = []
         # set up the list of parameters
         for i in range(self.options.n_components):
             parlist = np.append(parlist, ["m" + str(i)] * (n_phaseknots * n_waveknots))
         if self.options.host_component:
             parlist = np.append(parlist, ["mhost"] * (n_phaseknots * n_waveknots))
+        if self.options.masscorrection_rank:
+            nmasscorr = (len(self.options.masscorrection_knots) - 1) * masscorrsubspace.shape[1]
+            for i in range(self.options.n_components):
+                parlist = np.append(parlist, [f"masscorr{i}"] * nmasscorr)
         if self.options.n_colorpars:
             parlist = np.append(
                 parlist,
@@ -504,6 +606,9 @@ class TrainSALT(TrainSALTBase):
             waveknotloc=waveknotloc,
             errphaseknotloc=errphaseknotloc,
             errwaveknotloc=errwaveknotloc,
+            masscorrphasebasis=masscorrphasebasis,
+            masscorrwavebasis=masscorrwavebasis,
+            masscorrsubspace=masscorrsubspace,
         )
         # initial guesses
         n_params = parlist.size
@@ -541,6 +646,9 @@ class TrainSALT(TrainSALTBase):
                     data = pickle.load(fin)
                     pars = data[-1][0]
             for key in np.unique(parlist):
+                if key.startswith("masscorr") and key not in names:
+                    log.info(f"{key} is not in the previous training, so it starts at zero")
+                    continue
                 try:
                     guess[parlist == key] = pars[names == key]
                 except:
@@ -565,43 +673,32 @@ class TrainSALT(TrainSALTBase):
             if self.options.host_component:
                 guess[parlist == "mhost"] = mhostknots
             if self.options.n_colorpars:
+                initcolorlaw = colorlaw.getcolorlaw(
+                    self.options.colorlaw_function[0]
+                )(self.options.n_colorpars[0], self.options.colorwaverange)
                 if self.options.initsalt2model:
                     # if len(self.options.n_colorpars)>1: raise ValueError('Multiple color laws specified with initsalt2model option')
-                    if self.options.n_colorpars == [4]:
-                        guess[parlist == "cl"] = [
-                            -0.504294,
-                            0.787691,
-                            -0.461715,
-                            0.0815619,
-                        ]
-                    else:
-                        clwave = np.linspace(
-                            self.options.waverange[0], self.options.waverange[1], 1000
-                        )
-                        salt2cl = SALT2ColorLaw(
-                            [2800.0, 7000.0],
-                            [-0.504294, 0.787691, -0.461715, 0.0815619],
-                        )(clwave)
-                        initcolorlaw = colorlaw.getcolorlaw(
-                            self.options.colorlaw_function[0]
-                        )(self.options.n_colorpars[0], self.options.colorwaverange)
+                    clwave = np.linspace(
+                        self.options.waverange[0], self.options.waverange[1], 1000
+                    )
+                    salt2cl = _SALT2COLORLAW(clwave)
 
-                        def bestfit(p):
-                            cl_init = initcolorlaw(1, p, clwave)
-                            return cl_init - salt2cl
+                    def bestfit(p):
+                        cl_init = initcolorlaw(1, p, clwave)
+                        return cl_init - salt2cl
 
-                        md = least_squares(
-                            bestfit, np.zeros(self.options.n_colorpars[0])
-                        )
-                        if (
-                            "termination conditions are satisfied" not in md.message
-                            and "termination condition is satisfied" not in md.message
-                        ):
+                    md = least_squares(
+                        bestfit, np.zeros(self.options.n_colorpars[0])
+                    )
+                    if (
+                        "termination conditions are satisfied" not in md.message
+                        and "termination condition is satisfied" not in md.message
+                    ):
 
-                            raise RuntimeError("problem initializing color law!")
-                        guess[parlist == "cl0"] = md.x
+                        raise RuntimeError("problem initializing color law!")
+                    guess[parlist == "cl0"] = md.x
                 else:
-                    guess[parlist == "cl0"] = [0.0] * self.options.n_colorpars
+                    guess[parlist == "cl0"] = [0.0] * self.options.n_colorpars[0]
             if self.options.n_colorscatpars:
 
                 guess[parlist == "clscat"] = clscatcoeffs
@@ -719,13 +816,9 @@ class TrainSALT(TrainSALTBase):
                 for k in specdata.keys():
                     order = (parlist == "specrecal_{}_{}".format(sn, k)).sum()
 
-                    pow = (order) - np.arange(order)
-                    recalCoord = (
-                        specdata[k].wavelength - np.mean(specdata[k].wavelength)
-                    ) / 2500
-                    drecaltermdrecal = (
-                        (recalCoord)[:, np.newaxis] ** (pow)[np.newaxis, :]
-                    ) / factorial(pow)[np.newaxis, :]
+                    drecaltermdrecal = specrecalbasis(
+                        specdata[k].wavelength, order, self.options.specrecalmethod
+                    )
 
                     zHel, x0, x1, c = (
                         datadict[sn].zHelio,
@@ -1240,7 +1333,8 @@ class TrainSALT(TrainSALTBase):
         Xfinal= saltresids.constraints.enforcefinaldefinitions(x_modelpars,saltresids.SALTModel(x_modelpars))
         if self.options.errors_from_hessianapprox: 
             sigma=saltresids.estimateparametererrorsfromhessian(Xfinal)
-            np.save(path.join(self.options.outputdir,'parametercovariance.npy'), sigma)
+            if self.options.write_large_outputs:
+                np.save(path.join(self.options.outputdir,'parametercovariance.npy'), sigma)
         else: sigma=None
         trainingresult=saltresids.processoptimizedparametersforoutput(Xfinal,x_modelpars,sigma)
         for k in datadict.keys():
@@ -1290,6 +1384,7 @@ class TrainSALT(TrainSALTBase):
         - salt3_color_dispersion.dat : Color scatter model
         - salt3train_snparams.txt : Best-fit SN parameters
         - SALT3.INFO : Model metadata
+        - salt3_masscorrection.npz : Host-mass correction, with masscorrection_rank > 0
         """
         if not os.path.exists(outdir):
             raise RuntimeError("desired output directory %s doesn't exist" % outdir)
@@ -1310,6 +1405,9 @@ class TrainSALT(TrainSALTBase):
 
         np.save("{}/salt3_mcmcchain.npy".format(outdir), chain)
         np.save("{}/salt3_loglikes.npy".format(outdir), loglikes)
+        if trainingresult.masscorrection is not None:
+            writemasscorrection(outdir, trainingresult.masscorrection,
+                                trainingresult.phase, trainingresult.wave)
 
         # Handle nones when dataerrsurfaces is None by writing it with 0's
         if trainingresult.dataerrsurfaces is None:
@@ -1443,121 +1541,93 @@ SIGMA_INT: 0.106  # used in simulation"""
         with open(f"{outdir}/SALT3.INFO", "w") as foutinfo:
             print(foutinfotext, file=foutinfo)
         if len(trainingresult.clpars) == 1:
-            colorlaw = trainingresult.clpars[0]
+            clpars = trainingresult.clpars[0]
+            fileversion = colorlaw.fileversion(self.options.colorlaw_function[0])
             with open(f"{outdir}/salt3_color_correction.dat", "w") as foutcl:
-                print(f"{len(colorlaw):.0f}", file=foutcl)
+                print(f"{len(clpars):.0f}", file=foutcl)
 
-                for c in colorlaw:
+                for c in clpars:
                     print(f"{c:8.10e}", file=foutcl)
                 print(
-                    f"""Salt2ExtinctionLaw.version 1
+                    f"""Salt2ExtinctionLaw.version {fileversion}
 Salt2ExtinctionLaw.min_lambda {self.options.colorwaverange[0]:.0f}
 Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                     file=foutcl,
                 )
         else:
-            for i, name, colorlaw in zip(
+            for i, name, clpars in zip(
                 range(trainingresult.clpars.shape[0]),
                 self.options.colorlaw_function,
                 trainingresult.clpars,
             ):
+                fileversion = colorlaw.fileversion(name)
                 with open(f"{outdir}/salt3_color_correction_{i}.dat", "w") as foutcl:
-                    print(f"{len(colorlaw):.0f}", file=foutcl)
-                    for c in colorlaw:
+                    print(f"{len(clpars):.0f}", file=foutcl)
+                    for c in clpars:
                         print(f"{c:8.10e}", file=foutcl)
                     print(
-                        f"""Salt2ExtinctionLaw.version 1
+                        f"""Salt2ExtinctionLaw.version {fileversion}
 Salt2ExtinctionLaw.min_lambda {self.options.colorwaverange[0]:.0f}
 Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                         file=foutcl,
                     )
 
         # best-fit and simulated SN params
+        # (entry as listed, path) for every ASCII light-curve file, in list order
+        snfiles = []
+        for snlist in self.options.snlists.split(","):
+            snlist = os.path.expandvars(snlist)
+            if not os.path.exists(snlist):
+                log.warning(
+                    f"SN list file {snlist} does not exist. Checking {data_rootdir}/trainingdata/{snlist}"
+                )
+                snlist = f"{data_rootdir}/trainingdata/{snlist}"
+                if not os.path.exists(snlist):
+                    raise RuntimeError(f"SN list file {snlist} does not exist")
+            for l in np.atleast_1d(np.genfromtxt(snlist, dtype="str")):
+                if ".fits" not in l.lower():
+                    snfiles += [(l, l if "/" in l else f"{os.path.dirname(snlist)}/{l}")]
+
         with open(f"{outdir}/salt3train_snparams.txt", "w") as foutsn:
             print(
                 "# SN x0 x1 c t0 SIM_x0 SIM_x1 SIM_c SIM_t0 SALT2_x0 SALT2_x1 SALT2_c SALT2_t0",
                 file=foutsn,
             )
             # print('# SN x0 x1 c_i c_g t0 SIM_x0 SIM_x1 SIM_c SIM_t0 SALT2_x0 SALT2_x1 SALT2_c SALT2_t0',file=foutsn)
-            for snlist in self.options.snlists.split(","):
-                snlist = os.path.expandvars(snlist)
-                if not os.path.exists(snlist):
-                    log.warning(
-                        f"SN list file {snlist} does not exist. Checking {data_rootdir}/trainingdata/{snlist}"
-                    )
-                    snlist = f"{data_rootdir}/trainingdata/{snlist}"
-                    if not os.path.exists(snlist):
-                        raise RuntimeError(f"SN list file {snlist} does not exist")
-
-                snfiles = np.genfromtxt(snlist, dtype="str")
-                snfiles = np.atleast_1d(snfiles)
-
-                for k in trainingresult.snparams.keys():
-                    foundfile = False
-                    (
-                        SIM_x0,
-                        SIM_x1,
-                        SIM_c,
-                        SIM_PEAKMJD,
-                        salt2x0,
-                        salt2x1,
-                        salt2c,
-                        salt2t0,
-                    ) = (-99, -99, -99, -99, -99, -99, -99, -99)
-                    for l in snfiles:
-                        if ".fits" in l.lower():
-                            continue
-                        if str(k) not in l:
-                            continue
-                        foundfile = True
-                        if "/" not in l:
-                            l = f"{os.path.dirname(snlist)}/{l}"
-                        sn = snana.SuperNova(l)
-                        if str(k) != str(sn.SNID):
-                            continue
-
-                        sn.SNID = str(sn.SNID)
-                        if "SIM_SALT2x0" in sn.__dict__.keys():
-                            SIM_x0 = sn.SIM_SALT2x0
-                        else:
-                            SIM_x0 = -99
-                        if "SIM_SALT2x1" in sn.__dict__.keys():
-                            SIM_x1 = sn.SIM_SALT2x1
-                        else:
-                            SIM_x1 = -99
-                        if "SIM_SALT2c" in sn.__dict__.keys():
-                            SIM_c = sn.SIM_SALT2c
-                        else:
-                            SIM_c = -99
-                        if "SIM_PEAKMJD" in sn.__dict__.keys():
-                            SIM_PEAKMJD = float(sn.SIM_PEAKMJD.split()[0])
-                        else:
-                            SIM_PEAKMJD = -99
+            for k in trainingresult.snparams.keys():
+                # The first file with this SNID is the one the training read
+                sn = None
+                for entry, l in snfiles:
+                    if str(k) not in entry:
+                        continue
+                    candidate = snana.SuperNova(l)
+                    if str(k) == str(candidate.SNID):
+                        sn = candidate
                         break
-                    if not foundfile:
-                        (
-                            SIM_x0,
-                            SIM_x1,
-                            SIM_c,
-                            SIM_PEAKMJD,
-                            salt2x0,
-                            salt2x1,
-                            salt2c,
-                            salt2t0,
-                        ) = (-99, -99, -99, -99, -99, -99, -99, -99)
-                    elif self.options.fitsalt2:
-                        salt2x0, salt2x1, salt2c, salt2t0 = self.salt2fit(sn, datadict)
+
+                if sn is None:
+                    SIM_x0, SIM_x1, SIM_c, SIM_PEAKMJD = -99, -99, -99, -99
+                else:
+                    SIM_x0 = sn.__dict__.get("SIM_SALT2x0", -99)
+                    SIM_x1 = sn.__dict__.get("SIM_SALT2x1", -99)
+                    SIM_c = sn.__dict__.get("SIM_SALT2c", -99)
+                    if "SIM_PEAKMJD" in sn.__dict__.keys():
+                        SIM_PEAKMJD = float(sn.SIM_PEAKMJD.split()[0])
                     else:
-                        salt2x0, salt2x1, salt2c, salt2t0 = -99, -99, -99, -99
+                        SIM_PEAKMJD = -99
+                if sn is not None and self.options.fitsalt2:
+                    salt2x0, salt2x1, salt2c, salt2t0 = self.salt2fit(sn, datadict)
+                else:
+                    salt2x0, salt2x1, salt2c, salt2t0 = -99, -99, -99, -99
 
-                    if "t0" not in trainingresult.snparams[k].keys():
-                        trainingresult.snparams[k]["t0"] = 0.0
+                if "t0" not in trainingresult.snparams[k].keys():
+                    trainingresult.snparams[k]["t0"] = 0.0
 
-                    print(
-                        f"{k} {trainingresult.snparams[k]['x0']:8.10e} {trainingresult.snparams[k]['x1']:.10f} {trainingresult.snparams[k]['c'] if 'c' in trainingresult.snparams[k] else trainingresult.snparams[k]['c0']:.10f} {trainingresult.snparams[k]['t0']:.10f} {SIM_x0:8.10e} {SIM_x1:.10f} {SIM_c:.10f} {SIM_PEAKMJD:.2f} {salt2x0:8.10e} {salt2x1:.10f} {salt2c:.10f} {salt2t0:.10f}",
-                        file=foutsn,
-                    )
-                    # print(f"{k} {trainingresult.snparams[k]['x0']:8.10e} {trainingresult.snparams[k]['x1']:.10f} {trainingresult.snparams[k]['c'] if 'c' in trainingresult.snparams[k] else trainingresult.snparams[k]['c0']:.10f} {trainingresult.snparams[k]['c1']:.10f} {trainingresult.snparams[k]['t0']:.10f} {SIM_x0:8.10e} {SIM_x1:.10f} {SIM_c:.10f} {SIM_PEAKMJD:.2f} {salt2x0:8.10e} {salt2x1:.10f} {salt2c:.10f} {salt2t0:.10f}",file=foutsn)
+                print(
+                    f"{k} {trainingresult.snparams[k]['x0']:8.10e} {trainingresult.snparams[k]['x1']:.10f} {trainingresult.snparams[k]['c'] if 'c' in trainingresult.snparams[k] else trainingresult.snparams[k]['c0']:.10f} {trainingresult.snparams[k]['t0']:.10f} {SIM_x0:8.10e} {SIM_x1:.10f} {SIM_c:.10f} {SIM_PEAKMJD:.2f} {salt2x0:8.10e} {salt2x1:.10f} {salt2c:.10f} {salt2t0:.10f}",
+                    file=foutsn,
+                )
+                # print(f"{k} {trainingresult.snparams[k]['x0']:8.10e} {trainingresult.snparams[k]['x1']:.10f} {trainingresult.snparams[k]['c'] if 'c' in trainingresult.snparams[k] else trainingresult.snparams[k]['c0']:.10f} {trainingresult.snparams[k]['c1']:.10f} {trainingresult.snparams[k]['t0']:.10f} {SIM_x0:8.10e} {SIM_x1:.10f} {SIM_c:.10f} {SIM_PEAKMJD:.2f} {salt2x0:8.10e} {salt2x1:.10f} {salt2c:.10f} {salt2t0:.10f}",file=foutsn)
 
         keys = ["num_lightcurves", "num_spectra", "num_sne"]
         yamloutputdict = {key.upper(): getattr(trainingresult, key) for key in keys}
@@ -1655,6 +1725,7 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
         Generated outputs include:
         - SALTmodelcomp.png : M0, M1 surface comparison with SALT2
         - SALTmodelerrcomp.pdf : Error surface comparison
+        - SALTmasscomp.pdf : Host-mass correction, with masscorrection_rank > 0
         - lcfits.pdf : Light curve fit residuals for all SNe
         - speccomp_*.pdf : Spectral comparison plots
         - saltparcomp.png : Parameter comparison (if fitsalt2=True)
@@ -1663,9 +1734,7 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
         plt.subplots_adjust(
             left=None, bottom=None, right=None, top=0.85, wspace=0.025, hspace=0
         )
-        x0, x1, c, t0 = np.loadtxt(
-            f"{outputdir}/salt3train_snparams.txt", unpack=True, usecols=[1, 2, 3, 4]
-        )
+        t0 = np.loadtxt(f"{outputdir}/salt3train_snparams.txt", usecols=[4])
         snid = np.genfromtxt(
             f"{outputdir}/salt3train_snparams.txt",
             unpack=True,
@@ -1673,31 +1742,43 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
             usecols=[0],
         )
 
-        if self.options.fitsalt2:
-            ValidateParams.main(
-                f"{outputdir}/salt3train_snparams.txt", f"{outputdir}/saltparcomp.png"
+        plots = parsevalidationplots(self.options.validation_plots)
+        if modelonly:
+            plots -= {"lcresiduals", "specresiduals"}
+
+        if "modelsummary" in plots:
+            if self.options.fitsalt2:
+                ValidateParams.main(
+                    f"{outputdir}/salt3train_snparams.txt", f"{outputdir}/saltparcomp.png"
+                )
+
+            plotSALTModel.mkModelErrPlot(
+                outputdir,
+                outfile=f"{outputdir}/SALTmodelerrcomp.pdf",
+                xlimits=[self.options.waverange[0], self.options.waverange[1]],
             )
 
-        plotSALTModel.mkModelErrPlot(
-            outputdir,
-            outfile=f"{outputdir}/SALTmodelerrcomp.pdf",
-            xlimits=[self.options.waverange[0], self.options.waverange[1]],
-        )
-
-        plotSALTModel.mkModelPlot(
-            outputdir,
-            outfile=f"{outputdir}/SALTmodelcomp.png",
-            xlimits=[self.options.waverange[0], self.options.waverange[1]],
-            n_colorpars=self.options.n_colorpars,
-            host_component=self.options.host_component,
-            colorlaw_function=self.options.colorlaw_function,
-        )
-        SynPhotPlot.plotSynthPhotOverStretchRange(
-            "{}/synthphotrange.pdf".format(outputdir), outputdir, "SDSS"
-        )
-        SynPhotPlot.overPlotSynthPhotByComponent(
-            "{}/synthphotoverplot.pdf".format(outputdir), outputdir, "SDSS"
-        )
+            plotSALTModel.mkModelPlot(
+                outputdir,
+                outfile=f"{outputdir}/SALTmodelcomp.png",
+                xlimits=[self.options.waverange[0], self.options.waverange[1]],
+                n_colorpars=self.options.n_colorpars,
+                host_component=self.options.host_component,
+                colorlaw_function=self.options.colorlaw_function,
+            )
+            SynPhotPlot.plotSynthPhotOverStretchRange(
+                "{}/synthphotrange.pdf".format(outputdir), outputdir, "SDSS"
+            )
+            SynPhotPlot.overPlotSynthPhotByComponent(
+                "{}/synthphotoverplot.pdf".format(outputdir), outputdir, "SDSS"
+            )
+            if path.exists(path.join(outputdir, MASSCORRECTIONFILE)):
+                plotmasscorrection(
+                    f"{outputdir}/SALTmasscomp.pdf",
+                    outputdir,
+                    logmasses=[sn.hostlogmass for sn in datadict.values()],
+                    xlimits=[self.options.waverange[0], self.options.waverange[1]],
+                )
 
         snfiles_tot = np.array([])
         for j, snlist in enumerate(self.options.snlists.split(",")):
@@ -1712,9 +1793,13 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                 skip_header=1,
             )
             parameters = parameters.astype(float)
-            CheckSALTParams.checkSALT(
-                parameters, parlist, snfiles, snlist, outputdir, idx=j
-            )
+            if "modelsummary" in plots:
+                CheckSALTParams.checkSALT(
+                    parameters, parlist, snfiles, snlist, outputdir, idx=j
+                )
+        # SN parameters from models trained before snparams used the final
+        # definitions don't match the templates, so read them from the model
+        snpars = dict(zip(parlist, parameters))
 
         # kcor files
         kcordict = {}
@@ -1755,12 +1840,14 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
 
         plt.close("all")
 
-        if modelonly:
+        if not plots & {"lcresiduals", "specresiduals"}:
             return
 
-        pdf_pages = PdfPages(f"{outputdir}/lcfits.pdf")
+        if "lcresiduals" in plots:
+            pdf_pages = PdfPages(f"{outputdir}/lcfits.pdf")
         import matplotlib.gridspec as gridspec
 
+        comparisonsource = "salt3"
         gs1 = gridspec.GridSpec(3, 5)
         gs1.update(wspace=0.0)
         i = 0
@@ -1774,36 +1861,25 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
         salt3m1phase, salt3m1wave, salt3m1flux = np.genfromtxt(
             f"{outputdir}/{m1file}", unpack=True
         )
-        salt2phase, salt2wave, salt2flux = np.genfromtxt(
-            f"{salt2dir}/salt2_template_0.dat", unpack=True
-        )
-        salt2m1phase, salt2m1wave, salt2m1flux = np.genfromtxt(
-            f"{salt2dir}/salt2_template_1.dat", unpack=True
-        )
         salt3phase = np.unique(salt3phase)
         salt3wave = np.unique(salt3wave)
         salt3flux = salt3flux.reshape([len(salt3phase), len(salt3wave)])
         salt3m1flux = salt3m1flux.reshape([len(salt3phase), len(salt3wave)])
-        salt2phase = np.unique(salt2phase)
-        salt2wave = np.unique(salt2wave)
-        salt2m0flux = salt2flux.reshape([len(salt2phase), len(salt2wave)])
-        salt2flux = salt2flux.reshape([len(salt2phase), len(salt2wave)])
-        salt2m1flux = salt2m1flux.reshape([len(salt2phase), len(salt2wave)])
 
         saltdict = {
             "salt3phase": salt3phase,
             "salt3wave": salt3wave,
             "salt3flux": salt3flux,
-            "salt3m1phase": salt3m1phase,
-            "salt3m1wave": salt3m1wave,
             "salt3m1flux": salt3m1flux,
-            "salt2phase": salt2phase,
-            "salt2wave": salt2wave,
-            "salt2m0flux": salt2m0flux,
-            "salt2m1phase": salt2m1phase,
-            "salt2m1wave": salt2m1wave,
-            "salt2m1flux": salt2m1flux,
         }
+        if self.options.n_components == 3:
+            saltdict["salt3m2flux"] = np.genfromtxt(
+                f"{outputdir}/salt3_template_2.dat", usecols=[2]
+            ).reshape(salt3flux.shape)
+        # With the host-mass correction, each SN is compared with the model at its host mass
+        masscorr = None
+        if path.exists(path.join(outputdir, MASSCORRECTIONFILE)):
+            masscorr = readmasscorrection(outputdir)[0]
 
         for j, snlist in enumerate(self.options.snlists.split(",")):
             snlist = os.path.expandvars(snlist)
@@ -1819,7 +1895,7 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                     raise RuntimeError(f"SN list file {snlist} does not exist")
 
             tspec = time.time()
-            if self.options.dospec:
+            if self.options.dospec and "specresiduals" in plots:
                 if self.options.binspec:
                     binspecres = self.options.binspecres
                 else:
@@ -1836,11 +1912,13 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                     binspecres=binspecres,
                 )
             log.info(f"plotting spectra took {time.time()-tspec:.1f}")
+            if "lcresiduals" not in plots:
+                continue
 
             snfiles = np.genfromtxt(snlist, dtype="str")
             snfiles = np.atleast_1d(snfiles)
             fitx1, fitc = False, False
-            if self.options.n_components == 2:
+            if self.options.n_components >= 2:
                 fitx1 = True
             if self.options.n_colorpars[0] > 0:
                 fitc = True
@@ -1863,7 +1941,7 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
 
             tlc = time.time()
             count = 0
-            salt2_chi2tot, salt3_chi2tot = 0, 0
+            comparison_chi2tot, salt3_chi2tot = 0, 0
             plotsnlist = []
             snfilelist = []
             for l in snfiles:
@@ -1907,44 +1985,44 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
 
             for sn, l in zip(plotsnlist, snfilelist):
 
-                if not i % 15:
-                    fig = plt.figure()
-                try:
-                    ax1 = plt.subplot(gs1[i % 15])
-                    ax2 = plt.subplot(gs1[(i + 1) % 15])
-                    ax3 = plt.subplot(gs1[(i + 2) % 15])
-                    ax4 = plt.subplot(gs1[(i + 3) % 15])
-                    ax5 = plt.subplot(gs1[(i + 4) % 15])
-                except:
-                    import pdb
-
-                    pdb.set_trace()
-
                 if sn.SNID not in snid:
                     log.warning(f"sn {sn.SNID} not in output files")
                     continue
-                x0sn, x1sn, csn, t0sn = (
-                    x0[snid == sn.SNID][0],
-                    x1[snid == sn.SNID][0],
-                    c[snid == sn.SNID][0],
-                    t0[snid == sn.SNID][0],
-                )
-                if not fitc:
-                    csn = 0
-                if not fitx1:
-                    x1sn = 0
+
+                if not i % 15:
+                    fig = plt.figure()
+                ax1 = plt.subplot(gs1[i % 15])
+                ax2 = plt.subplot(gs1[(i + 1) % 15])
+                ax3 = plt.subplot(gs1[(i + 2) % 15])
+                ax4 = plt.subplot(gs1[(i + 3) % 15])
+                ax5 = plt.subplot(gs1[(i + 4) % 15])
+
+                x0sn = snpars[f"x0_{sn.SNID}"]
+                x1sn = snpars.get(f"x1_{sn.SNID}", 0)
+                x2sn = snpars.get(f"x2_{sn.SNID}", 0)
+                csn = snpars.get(f"c0_{sn.SNID}", 0)
+                t0sn = t0[snid == sn.SNID][0]
 
                 if ".fits" in l.lower():
                     snidval = int(sn.SNID)
                 else:
                     snidval = None
-                salt2chi2, salt3chi2 = ValidateLightcurves.customfilt(
+                sndict = saltdict
+                if masscorr is not None:
+                    sndata = datadict.get(sn.SNID)
+                    surfaces = surfacesatmass(
+                        masscorr, *((np.nan, np.nan) if sndata is None
+                                    else (sndata.hostlogmass, sndata.hostlogmasserr)))
+                    sndict = {**saltdict, **dict(zip(
+                        ["salt3flux", "salt3m1flux", "salt3m2flux"], surfaces))}
+                comparisonchi2, salt3chi2 = ValidateLightcurves.customfilt(
                     f"{outputdir}/lccomp_{sn.SNID}.png",
                     l,
                     outputdir,
                     t0=t0sn,
                     x0=x0sn,
                     x1=x1sn,
+                    x2=x2sn,
                     c=csn,
                     fitx1=fitx1,
                     fitc=fitc,
@@ -1955,11 +2033,11 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                     ax3=ax3,
                     ax4=ax4,
                     ax5=ax5,
-                    saltdict=saltdict,
-                    n_colorpars=self.options.n_colorpars,
+                    saltdict=sndict,
                     snid=snidval,
+                    modelsource=comparisonsource,
                 )
-                salt2_chi2tot += salt2chi2
+                comparison_chi2tot += comparisonchi2
                 salt3_chi2tot += salt3chi2
                 if i % 15 == 10:
                     pdf_pages.savefig()
@@ -1972,12 +2050,13 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                 count += 1
             log.info(f"plotted light curves for {count} SNe")
             log.info(
-                f"total chi^2 is {salt2_chi2tot:.1f} for SALT2 and {salt3_chi2tot:.1f} for SALT3"
+                f"total chi^2 is {comparison_chi2tot:.1f} for {comparisonsource} and {salt3_chi2tot:.1f} for the trained model"
             )
-        if not i % 15 == 0:
-            pdf_pages.savefig()
-        pdf_pages.close()
-        log.info(f"plotting light curves took {time.time()-tlc:.1f}")
+        if "lcresiduals" in plots:
+            if not i % 15 == 0:
+                pdf_pages.savefig()
+            pdf_pages.close()
+            log.info(f"plotting light curves took {time.time()-tlc:.1f}")
 
     def main(self, return_optimizer=False):
         """
@@ -2063,15 +2142,16 @@ Salt2ExtinctionLaw.max_lambda {self.options.colorwaverange[1]:.0f}""",
                 + 1,
                 True,
             )
-            datadensity.datadensityplot(
-                path.join(self.options.outputdir, "datadensity.pdf"),
-                phasebins,
-                wavebins,
-                datadict,
-                self.kcordict,
-                1500,
-                200,
-            )
+            if "modelsummary" in parsevalidationplots(self.options.validation_plots):
+                datadensity.datadensityplot(
+                    path.join(self.options.outputdir, "datadensity.pdf"),
+                    phasebins,
+                    wavebins,
+                    datadict,
+                    self.kcordict,
+                    1500,
+                    200,
+                )
             # fit the model - initial pass
             if self.options.stage == "all" or self.options.stage == "train":
                 # read the data
@@ -2247,6 +2327,7 @@ config file options can be overwridden at the command line"""
 
         if salt.options.stage not in ["all", "validate", "train"]:
             raise RuntimeError("stage must be one of all, validate, train")
+        parsevalidationplots(salt.options.validation_plots)
         with open(path.join(salt.options.outputdir, "options.json"), "w") as optfile:
             import json
 
