@@ -293,9 +293,12 @@ class SALTResids:
     ]
     configoptionnames = set()
 
-    def __init__(self, datadict, kcordict, saltconfiguration, options):
+    def __init__(self, datadict, kcordict, saltconfiguration, options, shareddata=None):
         inittime = time.time()
 
+        # ``shareddata``: another SALTResids built from the same raw data with
+        # the same shard assignment (e.g. another cross-validation fold); its
+        # precomputed per-SN quantities and batches are reused.
         # ===== Basic initialization =====
         # Store input data and configuration
         self.nstep = 0
@@ -673,7 +676,17 @@ class SALTResids:
         start = time.time()
 
         cachedbatches = None
-        if bool(self.trainingcachefile) and path.exists(self.trainingcachefile):
+        if shareddata is not None and shareddata.shardassignment != self.shardassignment:
+            log.info("Shard assignment differs from the shared object's; not reusing its data")
+            shareddata = None
+        if shareddata is not None:
+            log.info("Reusing precomputed quantities and batches of another SALTResids")
+            self.datadict = shareddata.datadict
+            cachedbatches = (
+                shareddata.shardbatchedphotdata,
+                shareddata.shardbatchedspecdata,
+            )
+        elif bool(self.trainingcachefile) and path.exists(self.trainingcachefile):
             log.info(
                 f"Loading precomputed quantities from file {self.trainingcachefile}"
             )
@@ -843,6 +856,7 @@ class SALTResids:
         Sets
         ----
         nshards, shards, trainingshards, validationshards : shard layout
+        validationfold : cross-validation fold selecting the validation shards
         shardassignment : dict SNID -> shard
         trainingsnids, validationsnids : frozensets of SNIDs
         shardsnparams : dict shard -> boolean mask over parameters of the
@@ -859,6 +873,9 @@ class SALTResids:
         if self.nshards <= 1:
             self.nvalidationshards = 0
         self.regtuningsplitseed = int(getattr(self, "regtuningsplitseed", 0) or 0)
+        self.validationfold = int(getattr(self, "validationfold", 0) or 0)
+        if self.nvalidationshards == 0:
+            self.validationfold = 0
         self.shardstrata = sharding.parsestrata(
             getattr(self, "shardstrata", "survey,specrichness")
         )
@@ -872,10 +889,10 @@ class SALTResids:
         )
         self.shards = tuple(range(self.nshards))
         self.validationshards = sharding.validationshardids(
-            self.nshards, self.nvalidationshards
+            self.nshards, self.nvalidationshards, self.validationfold
         )
         self.trainingshards = sharding.trainingshardids(
-            self.nshards, self.nvalidationshards
+            self.nshards, self.nvalidationshards, self.validationfold
         )
         self.trainingsnids = frozenset(
             snid for snid, s in self.shardassignment.items() if s in self.trainingshards
@@ -950,7 +967,8 @@ class SALTResids:
         if self.nshards > 1:
             log.info(
                 f"Divided {len(self.datadict)} SNe into {self.nshards} shards "
-                f"({len(self.validationshards)} validation) using strata {self.shardstrata}"
+                f"({len(self.validationshards)} validation: {self.validationshards}, "
+                f"fold {self.validationfold}) using strata {self.shardstrata}"
             )
 
     def normalizeshard(self, shard):

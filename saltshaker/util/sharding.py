@@ -12,7 +12,9 @@ assignshards
     Assign every SN to one of ``nshards`` shards, stratified and balanced by
     data volume.
 validationshardids
-    Shard ids that play the validation role.
+    Shard ids that play the validation role in a cross-validation fold.
+nfolds
+    Number of disjoint validation folds a shard layout supports.
 shardreport
     Per-shard summary table (SN count, photometric and spectroscopic points).
 """
@@ -27,6 +29,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "assignshards",
     "validationshardids",
+    "nfolds",
     "trainingshardids",
     "datavolume",
     "npoints",
@@ -97,19 +100,41 @@ def parsestrata(strata):
     return strata
 
 
-def validationshardids(nshards, nvalidation):
-    """The validation shards are the last ``nvalidation`` shard ids."""
+def nfolds(nshards, nvalidation):
+    """Number of disjoint validation folds the shards support (``nshards // nvalidation``)."""
+    if nshards <= 1 or nvalidation <= 0:
+        return 1
+    return nshards // nvalidation
+
+
+def validationshardids(nshards, nvalidation, fold=0):
+    """
+    Shard ids that play the validation role in cross-validation fold ``fold``.
+
+    Fold 0 holds out the last ``nvalidation`` shards; each later fold holds out
+    the ``nvalidation`` shards before those of the previous fold, so folds
+    ``0 .. nfolds(nshards, nvalidation) - 1`` hold out disjoint sets of shards
+    and, when ``nvalidation`` divides ``nshards``, every shard exactly once.
+    E.g. 5 shards, 1 validation shard: folds 0..4 hold out shards 4, 3, 2, 1, 0.
+    """
     if nvalidation < 0 or (nvalidation >= nshards and nshards > 1):
         raise ValueError(
             f"Need 0 <= nvalidationshards < nshards (got {nvalidation} of {nshards})"
         )
-    if nshards <= 1:
+    if nshards <= 1 or nvalidation == 0:
         return ()
-    return tuple(range(nshards - nvalidation, nshards))
+    nf = nfolds(nshards, nvalidation)
+    if not 0 <= fold < nf:
+        raise ValueError(
+            f"validationfold must be in [0, {nf}) for {nshards} shards with "
+            f"{nvalidation} validation shard(s) (got {fold})"
+        )
+    start = nshards - (fold + 1) * nvalidation
+    return tuple(range(start, start + nvalidation))
 
 
-def trainingshardids(nshards, nvalidation):
-    validation = validationshardids(nshards, nvalidation)
+def trainingshardids(nshards, nvalidation, fold=0):
+    validation = validationshardids(nshards, nvalidation, fold)
     return tuple(i for i in range(max(nshards, 1)) if i not in validation)
 
 

@@ -232,6 +232,34 @@ class test_shardedresids(unittest.TestCase):
             inner.assertnoleakage(inner.validationsnparams, self.train[0])
         inner.assertnoleakage(self.sharded.imodelonly, self.train[0])
 
+    # ----- cross-validation folds -----
+
+    def _otherfold(self):
+        if not hasattr(type(self), "_fold1"):
+            from saltshaker.training.saltresids import saltconfiguration
+            r = self.sharded
+            options = copy.copy(self.shardoptions)
+            options.validationfold = 1
+            config = saltconfiguration(r.parlist, r.phaseknotloc, r.waveknotloc,
+                                       r.errphaseknotloc, r.errwaveknotloc)
+            type(self)._fold1 = saltresids.SALTResids(
+                r.rawdatadict, r.kcordict, config, options, shareddata=r)
+        return self._fold1
+
+    def test_fold_rotates_validation_and_shares_data(self):
+        r, f = self.sharded, self._otherfold()
+        self.assertEqual(f.shardassignment, r.shardassignment)
+        self.assertNotEqual(f.validationshards, r.validationshards)
+        self.assertTrue(f.validationsnids.isdisjoint(r.validationsnids))
+        self.assertIs(f.datadict, r.datadict)
+        self.assertIs(f.shardbatchedphotdata, r.shardbatchedphotdata)
+        np.testing.assert_allclose(f.neffRaw, f.rawEffectivePoints(f.trainingsnids))
+        self.assertEqual(set(f.parlist[i].split("_", 1)[1] for i in f.ix1_pop), set(f.trainingsnids))
+        # Losses on a given shard do not depend on which fold the object is
+        for s in r.shards:
+            np.testing.assert_allclose(float(f.maxlikefit(self.x, dopriors=False, shard=s)),
+                                       float(r.maxlikefit(self.x, dopriors=False, shard=s)), rtol=1e-12)
+
 
 def _set(x, i, value):
     y = np.array(x, copy=True)

@@ -77,6 +77,25 @@ class test_sharding(unittest.TestCase):
         with self.assertRaises(ValueError):
             sharding.validationshardids(3, 3)
 
+    def test_folds_rotate_validation(self):
+        self.assertEqual(sharding.nfolds(5, 1), 5)
+        self.assertEqual(sharding.nfolds(6, 2), 3)
+        self.assertEqual(sharding.nfolds(1, 0), 1)
+        # Fold 0 is the pre-existing (last shards) choice
+        self.assertEqual(sharding.validationshardids(5, 1, 0), sharding.validationshardids(5, 1))
+        held = [sharding.validationshardids(5, 1, k) for k in range(5)]
+        self.assertEqual(held, [(4,), (3,), (2,), (1,), (0,)])
+        held = [sharding.validationshardids(6, 2, k) for k in range(3)]
+        self.assertEqual(sorted(sum(held, ())), list(range(6)))
+        for k in range(5):
+            val = sharding.validationshardids(5, 1, k)
+            train = sharding.trainingshardids(5, 1, k)
+            self.assertEqual(sorted(val + train), list(range(5)))
+        with self.assertRaises(ValueError):
+            sharding.validationshardids(5, 1, 5)
+        with self.assertRaises(ValueError):
+            sharding.validationshardids(5, 2, 2)
+
     def test_report(self):
         assignment = sharding.assignshards(self.datadict, 3, 1, seed=0)
         rows = sharding.shardreport(self.datadict, assignment, validation=(2,))

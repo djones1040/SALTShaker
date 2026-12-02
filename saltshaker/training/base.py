@@ -497,6 +497,15 @@ class TrainSALTBase:
         successful = successful & wrapaddingargument(
             config,
             "trainparams",
+            "validationfold",
+            type=int,
+            default=0,
+            help="Cross-validation fold, i.e. which shards are held out: fold k holds out the nvalidationshards "
+            "shards before those of fold k-1, fold 0 the last ones (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
             "shardstrata",
             type=str,
             default="survey,specrichness",

@@ -15,6 +15,17 @@ with a hyperoptimizer from :mod:`saltshaker.training.hyperopt`:
 3. take the regularization with the lowest validation loss and (by default)
    retrain on all SNe with it, refitting the error model.
 
+With ``regtuningnfolds = K > 1`` the tuning is K-fold cross-validated: the
+validation role rotates over K disjoint sets of shards (see
+:func:`saltshaker.util.sharding.validationshardids`). Each fold has its own
+SALTResids (sharing the precomputed data), its own burn-in and error model, and
+its own warm-start cache; steps 1-2 are run in every fold, and the score of a
+regularization value is the validation loss combined over the folds (summed
+for ``nll`` / ``studentt``, so every held-out SN counts once; averaged for
+``medianpull``). E.g. ``nshards = 5``, ``nvalidationshards = 1``,
+``regtuningnfolds = 5`` (or 0, for all folds) is 5-fold cross-validation.
+The cost is K times that of a single split.
+
 Select with ``optimizer = regtuning`` and set ``nshards`` / ``nvalidationshards``.
 """
 
@@ -23,6 +34,7 @@ import csv
 import logging
 import sys
 from os import path
+from types import SimpleNamespace
 
 import numpy as np
 from jax import numpy as jnp
@@ -54,6 +66,20 @@ class regtuning(salttrainingoptimizer):
         if self.regtuningrefit not in ('full', 'sharded'):
             raise ValueError(f"regtuningrefit must be 'full' or 'sharded', not {self.regtuningrefit!r}")
         self.inner = shardedrprop(guess, saltresids, outputdir, options)
+        maxfolds = sharding.nfolds(saltresids.nshards, saltresids.nvalidationshards)
+        nfolds = maxfolds if self.regtuningnfolds == 0 else self.regtuningnfolds
+        if not 1 <= nfolds <= maxfolds:
+            raise ValueError(
+                f"regtuningnfolds must be between 1 and {maxfolds} (or 0 for all) with "
+                f"nshards={saltresids.nshards}, nvalidationshards={saltresids.nvalidationshards}; "
+                f"got {self.regtuningnfolds}")
+        if nfolds > 1 and saltresids.nshards % saltresids.nvalidationshards:
+            log.warning(f'nvalidationshards={saltresids.nvalidationshards} does not divide '
+                        f'nshards={saltresids.nshards}: some shards are never held out')
+        # Fold ids, starting with the configured one, which uses saltresids itself
+        self.foldids = [(saltresids.validationfold + k) % maxfolds for k in range(nfolds)]
+        self.guess = guess
+        self.folds = None  # built in optimize
         bounds = hyperopt.parsegrid(self.regtuninggrid)
         self.parametrization = hyperopt.regularizationparametrization(
             saltresids.defaultregweights, bounds.keys(), self.tieregularizationcomponents
@@ -65,7 +91,6 @@ class regtuning(salttrainingoptimizer):
             seed=saltresids.regtuningsplitseed,
         )
         self.history = []
-        self.solutions = []  # (z vector, X)
 
     @classmethod
     def add_training_options(cls, parser, config):
@@ -85,6 +110,11 @@ class regtuning(salttrainingoptimizer):
                                               f"{', '.join(hyperopt.__dimensions__)} (default=%(default)s)")
         successful &= wrapaddingargument(config, 'regtuning', 'regtuningmaxevals', type=int, default=0,
                                          help='Maximum number of regularization values to evaluate; 0 for no limit (grid) (default=%(default)s)')
+        successful &= wrapaddingargument(config, 'regtuning', 'regtuningnfolds', type=int, default=1,
+                                         help='Number of cross-validation folds: the validation role rotates over this many '
+                                              'disjoint sets of nvalidationshards shards, and the validation loss is combined '
+                                              'over them; 1 for a single held-out split, 0 for all nshards // nvalidationshards '
+                                              'folds (default=%(default)s)')
         successful &= wrapaddingargument(config, 'regtuning', 'regtuningvalmetric', type=str, default='nll',
                                          help="Validation metric: 'nll', 'studentt' or 'medianpull' (default=%(default)s)")
         successful &= wrapaddingargument(config, 'regtuning', 'regtuningstudenttdof', type=float, default=4.0,
@@ -110,37 +140,112 @@ class regtuning(salttrainingoptimizer):
 
     # ----- helpers -----
 
-    def nearestsolution(self, zvec, default):
-        if not self.solutions:
-            return default
-        distances = [np.sum((zvec - v) ** 2) for v, _ in self.solutions]
-        return self.solutions[int(np.argmin(distances))][1]
+    @staticmethod
+    def nearestsolution(fold, zvec):
+        """Cached solution of ``fold`` with the nearest strengths, else its burn-in."""
+        if not fold.solutions:
+            return fold.X
+        distances = [np.sum((zvec - v) ** 2) for v, _ in fold.solutions]
+        return fold.solutions[int(np.argmin(distances))][1]
 
-    def evaluate(self, z, Xstart):
-        lam = self.parametrization.weights(z)
-        log.info(f'Regularization tuning: evaluating {z} -> {lam}')
+    def foldresids(self, fold):
+        """A SALTResids with the same shards as ``self.saltobj`` but validation fold ``fold``."""
+        from saltshaker.training.saltresids import SALTResids, saltconfiguration
+
+        sp = self.saltobj
+        options = copy.copy(self.options)
+        options.validationfold = fold
+        config = saltconfiguration(
+            sp.parlist, sp.phaseknotloc, sp.waveknotloc, sp.errphaseknotloc, sp.errwaveknotloc
+        )
+        resids = SALTResids(sp.rawdatadict, sp.kcordict, config, options, shareddata=sp)
+        resids.defaultregweights = sp.defaultregweights
+        assert resids.shardassignment == sp.shardassignment
+        return resids
+
+    def buildfolds(self):
+        folds = []
+        for k in self.foldids:
+            if k == self.saltobj.validationfold:
+                resids, inner = self.saltobj, self.inner
+            else:
+                log.info(f'Regularization tuning: building cross-validation fold {k}')
+                resids = self.foldresids(k)
+                inner = shardedrprop(self.guess, resids, self.outputdir, self.options)
+            log.info(f'Regularization tuning: fold {k} holds out shards {resids.validationshards}')
+            folds.append(SimpleNamespace(id=k, resids=resids, inner=inner, X=None, solutions=[]))
+        return folds
+
+    def evaluatefold(self, fold, z, lam, Xstart):
         if self.regtuningrefit == 'full':
-            X = self.inner.refit(Xstart, lam)
+            X = fold.inner.refit(Xstart, lam)
         else:
-            X = self.inner.shardedfit(Xstart, lam, maxepochs=self.regtuningepochs)
-        loss, parts, X = self.saltobj.validationloss(
+            X = fold.inner.shardedfit(Xstart, lam, maxepochs=self.regtuningepochs)
+        loss, parts, X = fold.resids.validationloss(
             X,
             metric=self.regtuningvalmetric,
             studenttdof=self.regtuningstudenttdof,
-            profiler=lambda X, shard: self.inner.profilesnparameters(
+            profiler=lambda X, shard: fold.inner.profilesnparameters(
                 X, shard, lam, niter=self.regtuningprofileiters),
         )
-        trainloss = self.inner.trainingloss(X, lam)
-        log.info(f'Regularization tuning: {z} validation {self.regtuningvalmetric} {loss:.6g}')
+        trainloss = fold.inner.trainingloss(X, lam)
+        if len(self.folds) > 1:
+            log.info(f'Regularization tuning: {z} fold {fold.id} validation '
+                     f'{self.regtuningvalmetric} {loss:.6g}')
         return loss, parts, trainloss, X
+
+    def combineparts(self, partslist):
+        """Combine the validation breakdowns of the folds (see the module docstring)."""
+        if len(partslist) == 1:
+            return dict(partslist[0])
+        combined = {'metric': self.regtuningvalmetric}
+        keys = []
+        for parts in partslist:
+            keys += [k for k in parts if k != 'metric' and k not in keys]
+        for k in keys:
+            values = [p[k] for p in partslist if k in p]
+            if k in ('nsn', 'nphot', 'nspec') or self.regtuningvalmetric != 'medianpull':
+                combined[k] = sum(values)
+            else:
+                values = [v for v in values if np.isfinite(v)]
+                combined[k] = float(np.mean(values)) if values else np.nan
+        return combined
+
+    def evaluate(self, z, zvec):
+        """
+        Validation loss of strengths ``z`` combined over the folds.
+
+        Returns (loss, parts, trainloss, X by fold, (validation loss, training loss) by fold).
+        """
+        lam = self.parametrization.weights(z)
+        log.info(f'Regularization tuning: evaluating {z} -> {lam}')
+        partslist, Xs, byfold = [], [], []
+        for fold in self.folds:
+            loss, parts, trainloss, X = self.evaluatefold(
+                fold, z, lam, self.nearestsolution(fold, zvec))
+            partslist.append(parts)
+            Xs.append(X)
+            byfold.append((loss, trainloss))
+        parts = self.combineparts(partslist)
+        loss = parts['total']
+        trainloss = float(np.mean([t for _, t in byfold]))
+        log.info(f'Regularization tuning: {z} validation {self.regtuningvalmetric} {loss:.6g}'
+                 + (f' (combined over {len(self.folds)} folds)' if len(self.folds) > 1 else ''))
+        return loss, parts, trainloss, Xs, byfold
 
     def writeshards(self):
         rows = self.saltobj.shardreport()
+        # Fold in which each shard is held out (-1: never)
+        heldoutin = {}
+        for fold in self.folds:
+            for shard in fold.resids.validationshards:
+                heldoutin[shard] = fold.id
         with open(path.join(self.outputdir, 'shards.txt'), 'w') as f:
-            f.write('# SNID shard role\n')
+            # role refers to the configured fold (validationfold)
+            f.write('# SNID shard role validationfold\n')
             for snid, shard in self.saltobj.shardassignment.items():
                 role = 'validation' if shard in self.saltobj.validationshards else 'training'
-                f.write(f'{snid} {shard} {role}\n')
+                f.write(f'{snid} {shard} {role} {heldoutin.get(shard, -1)}\n')
         with open(path.join(self.outputdir, 'shards_summary.txt'), 'w') as f:
             f.write(sharding.formatshardreport(rows) + '\n')
         log.info('Shard summary:\n' + sharding.formatshardreport(rows))
@@ -216,12 +321,16 @@ class regtuning(salttrainingoptimizer):
     # ----- driver -----
 
     def optimize(self, initvals):
+        self.folds = self.buildfolds()
         self.writeshards()
         lam0 = self.saltobj.defaultregweights
-        log.info('Regularization tuning: burn-in at the configured regularization')
-        X = self.inner.burnin(initvals, lam0)
-        if self.regtuningrefit == 'sharded':
-            X = self.inner.shardedfit(X, lam0)
+        for fold in self.folds:
+            log.info(f'Regularization tuning: burn-in at the configured regularization'
+                     + (f' (fold {fold.id})' if len(self.folds) > 1 else ''))
+            X = fold.inner.burnin(initvals, lam0)
+            if self.regtuningrefit == 'sharded':
+                X = fold.inner.shardedfit(X, lam0)
+            fold.X = X
 
         names = self.parametrization.names
         while not self.hyper.converged():
@@ -229,21 +338,27 @@ class regtuning(salttrainingoptimizer):
             if z is None:
                 break
             zvec = self.parametrization.vector(z)
-            Xstart = self.nearestsolution(zvec, X)
             try:
-                loss, parts, trainloss, Xz = self.evaluate(z, Xstart)
+                loss, parts, trainloss, Xs, byfold = self.evaluate(z, zvec)
             except Exception:
                 log.exception(f'Regularization tuning: evaluation at {z} failed')
-                loss, parts, trainloss, Xz = np.inf, {}, np.nan, None
-            self.hyper.observe(z, loss, Xz, parts)
-            if Xz is not None and np.isfinite(loss):
-                self.solutions.append((zvec, Xz))
+                loss, parts, trainloss, Xs, byfold = np.inf, {}, np.nan, None, None
+            if not np.isfinite(loss):
+                Xs = None
+            self.hyper.observe(z, loss, None if Xs is None else Xs[0], parts)
+            if Xs is not None:
+                for fold, Xz in zip(self.folds, Xs):
+                    fold.solutions.append((zvec, Xz))
             row = {f'z_{n}': z[n] for n in names}
             lam = self.parametrization.weights(z)
             for t, term in enumerate(type(lam).__terms__):
                 row[f'lambda_{term}'] = float(np.asarray(lam.lambdas)[t, 0])
             row['valloss'] = loss
             row['trainloss'] = trainloss
+            if len(self.folds) > 1:
+                for fold, (vl, tl) in zip(self.folds, byfold or [(np.inf, np.nan)] * len(self.folds)):
+                    row[f'valloss_fold{fold.id}'] = vl
+                    row[f'trainloss_fold{fold.id}'] = tl
             row.update({f'val_{k}': v for k, v in parts.items() if k != 'metric'})
             self.history.append(row)
             self.writehistory()
@@ -262,7 +377,8 @@ class regtuning(salttrainingoptimizer):
         self.writeconfig(lambest)
         self.plotcurve()
 
-        Xbest = self.nearestsolution(self.parametrization.vector(zbest), X)
+        # The configured fold (folds[0]) is self.saltobj
+        Xbest = self.nearestsolution(self.folds[0], self.parametrization.vector(zbest))
         if not self.regtuningfinalretrain:
             return Xbest
 
