@@ -247,28 +247,58 @@ def init_salt2(m0file=None,m1file=None,M0triplet=None,M1triplet=None,
 		
 		hphase,hwave,hflux = np.loadtxt(hsiaofile,unpack=True)
 
+		hsiaophases = np.unique(hphase)
+		def hsiaospectrum(p):
+			"""Hsiao flux on new_wave_grid at the Hsiao phase nearest to p."""
+			hp = hsiaophases[np.argmin(np.abs(hsiaophases-p))]
+			return np.interp(new_wave_grid,hwave[hphase == hp],hflux[hphase == hp])
+
+		templatephases = np.unique(phase)
+		if new_phase_grid.max() > hsiaophases.max() or new_phase_grid.min() < hsiaophases.min():
+			raise RuntimeError(f'phaserange {phaserange} extends beyond the Hsiao template '
+							   f'({hsiaophases.min()}, {hsiaophases.max()}) used to extend the initial model')
+
 		# scale hsiao to match end of SALT spectrum
 		m0_out,m1_out = np.zeros([len(new_phase_grid),len(new_wave_grid)]),\
 						np.zeros([len(new_phase_grid),len(new_wave_grid)])
 		phase_new, wave_new = np.array([]),np.array([])
-		for i,p in enumerate(new_phase_grid):
-			#hscale = np.median(m0flux[(phase == p) & (wave > 9100)])/\
-			#		 np.median(hflux[(hphase == p) & (hwave > 9100) & (hwave < 9200)])
-			#m0_p = np.zeros(len(new_wave_grid))
-			#m1_p = np.zeros(len(new_wave_grid))
-			#idx = np.where(new_wave_grid==9200)[0][0]
+		idx = np.where(new_wave_grid==wave.max())[0][0]
+		extended = {}
+		for p in templatephases:
 			hscale = np.median(m0flux[(phase == p) & (wave > wave.max()-100)])/\
 					 np.median(hflux[(hphase == p) & (hwave > wave.max()-100) & (hwave < wave.max())])
 			m0_p = np.zeros(len(new_wave_grid))
 			m1_p = np.zeros(len(new_wave_grid))
-			idx = np.where(new_wave_grid==wave.max())[0][0]
-			
 			m0_p[:idx+1] = m0flux[phase == p]; m1_p[:idx+1] = m1flux[phase == p]
-			m0_p[idx:] = np.interp(new_wave_grid,hwave[hphase == p],hflux[hphase == p])[idx:]*hscale; m1_p[idx:] = 0.0
+			m0_p[idx:] = hsiaospectrum(p)[idx:]*hscale; m1_p[idx:] = 0.0
+			extended[p] = m0_p,m1_p
+
+		# Phases outside the template (e.g. phaserange extending past its +50 days):
+		# follow the time evolution of the Hsiao template, keeping the per-wavelength
+		# ratio of M0 to Hsiao at the nearest template phase so M0 is continuous
+		# there; M1 is zero, as in the wavelength extension above.
+		ratios = {}
+		for pedge in (templatephases.min(),templatephases.max()):
+			hedge = hsiaospectrum(pedge)
+			ratios[pedge] = np.divide(extended[pedge][0],hedge,out=np.zeros_like(hedge),where=hedge > 0)
+		nextrapolated = 0
+		for i,p in enumerate(new_phase_grid):
+			if p in extended:
+				m0_p,m1_p = extended[p]
+			else:
+				pedge = templatephases.max() if p > templatephases.max() else templatephases.min()
+				if templatephases.min() < p < templatephases.max():
+					raise RuntimeError(f'Initial model has no spectrum at phase {p} inside its phase range')
+				m0_p = hsiaospectrum(p)*ratios[pedge]
+				m1_p = np.zeros(len(new_wave_grid))
+				nextrapolated += 1
 			m0_out[i,:] = m0_p
 			m1_out[i,:] = m1_p
 			phase_new = np.append(phase_new,[p]*len(new_wave_grid))
 			wave_new = np.append(wave_new,new_wave_grid)
+		if nextrapolated:
+			log.warning(f'Initial model covers phases {templatephases.min()} to {templatephases.max()}: '
+						f'{nextrapolated} phases of phaserange {phaserange} extrapolated with the Hsiao template, M1 = 0')
 
 		bspl = bisplrep(phase_new,wave_new,m0_out.flatten(),kx=order,ky=order, tx=splinephase,ty=splinewave,task=-1)
 		bsplm1 = bisplrep(phase_new,wave_new,

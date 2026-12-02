@@ -41,6 +41,8 @@ log=logging.getLogger(__name__)
 
 class rpropwithbacktracking(salttrainingoptimizer):
     configoptionnames=set()
+    # Re-center and decorrelate the SN population whenever c or coordinates move
+    recenterduringfit=True
 
     def __init__(self,guess,saltresids,outputdir,options):
         super().__init__(guess,saltresids,outputdir,options)
@@ -314,7 +316,7 @@ class rpropwithbacktracking(salttrainingoptimizer):
                 X,Xprev,loss,sign,grad,rates = iteration(X, Xprev,loss,sign,rates)
                 
             constrainedparams=  np.concatenate([self.saltobj.ic,self.saltobj.icoordinates])
-            if not np.allclose(X[constrainedparams],Xprev[constrainedparams]):
+            if self.recenterduringfit and not np.allclose(X[constrainedparams],Xprev[constrainedparams]):
                 X=self.saltobj.constraints.centeranddecorrelatedcolorsandcoords(X)
             self.losshistory+=[loss]
             self.Xhistory+=[X]
@@ -499,3 +501,263 @@ class rpropwithbacktracking(salttrainingoptimizer):
         #Set sign to 0 after a previous change
         sign= (sign * greatereq)
         return jnp.clip(Xnew,*self.Xbounds), lossval, sign, grad, learningrates
+
+
+class shardedrprop(rpropwithbacktracking):
+    """
+    Shard-wise variant of :class:`rpropwithbacktracking`.
+
+    After a burn-in that follows the existing rprop procedure on the training
+    shards (and fits the error model once), the model is refined in epochs.
+    Each epoch cycles through the training shards; for every shard it
+
+    1. profiles that shard's SN parameters with the model fixed, then
+    2. runs ``shardblockiters`` rprop iterations on the model-only parameters
+       (``saltresids.imodelonly``) using that shard's data, scaled by
+       ``datascale = N_train / n_shard`` to full training-sample size, plus the
+       (data-free) priors and regularization.
+
+    The error model (model-error surfaces, correlations, colour scatter) is
+    frozen after burn-in. Validation-shard SNe never enter a primal step; this
+    is asserted. Convergence is judged on the full training objective at the
+    end of each epoch: the fit stops once its relative change between epochs
+    is below ``shardconvergencetolerance``.
+
+    Selected with ``optimizer = shardedrprop``.
+    """
+
+    configoptionnames = set()
+    # Re-centering on the (small) training population changes the loss, and
+    # doing it after every iteration undoes the optimizer's progress. Here it
+    # is done only at stage and epoch boundaries (see recenter)
+    recenterduringfit = False
+
+    def __init__(self, guess, saltresids, outputdir, options):
+        super().__init__(guess, saltresids, outputdir, options)
+        self.regweights = saltresids.defaultregweights
+        self.trainingshards = tuple(saltresids.trainingshards)
+        self.validationshards = tuple(saltresids.validationshards)
+        if len(self.trainingshards) == 0:
+            raise ValueError("No training shards")
+        # Selector for all training data, as used by the burn-in and the
+        # convergence criterion
+        self.trainingselector = saltresids.normalizeshard(self.trainingshards)
+        self.validationsnparams = np.zeros(saltresids.npar, dtype=bool)
+        for s in self.validationshards:
+            self.validationsnparams |= saltresids.shardsnparams[s]
+        self.errormodelparams = ~saltresids.iModelParam
+        self.rng = np.random.default_rng(saltresids.regtuningsplitseed)
+        self.usesecondary = len(saltresids.constraints.use_secondary_constraint_names) > 0
+        self.epochhistory = []
+
+    @classmethod
+    def add_training_options(cls, parser, config):
+        parser = super().add_training_options(parser, config)
+        temp = generateerrortolerantaddmethod(parser)
+
+        def wrapaddingargument(*args, **kwargs):
+            cls.configoptionnames.add(args[2])
+            return temp(*args, **kwargs)
+
+        successful = wrapaddingargument(config, 'shardconfig', 'shardblockiters', type=int, default=20,
+                                        help='Number of rprop iterations on the model parameters per shard visit (default=%(default)s)')
+        successful &= wrapaddingargument(config, 'shardconfig', 'shardmaxepochs', type=int, default=10,
+                                         help='Maximum number of passes over the training shards (default=%(default)s)')
+        successful &= wrapaddingargument(config, 'shardconfig', 'shardconvergencetolerance', type=float, default=1e-3,
+                                         help='Stop when the training objective changes between epochs by less than this fraction of its value (default=%(default)s)')
+        successful &= wrapaddingargument(config, 'shardconfig', 'shardprofileiters', type=int, default=50,
+                                         help='Maximum rprop iterations when profiling the SN parameters of a shard (default=%(default)s)')
+        successful &= wrapaddingargument(config, 'shardconfig', 'shardorder', type=str, default='fixed',
+                                         help="Order in which training shards are visited each epoch: 'fixed' or 'shuffle' (default=%(default)s)")
+        if not successful:
+            sys.exit(1)
+        return parser
+
+    # ----- losses -----
+
+    def datascale(self, shard):
+        """Scale of a shard's data term to the size of the full training sample."""
+        shards = self.saltobj.shardlist(shard)
+        npoints = sum(self.saltobj.shardnpoints[s] for s in shards)
+        return self.saltobj.ntrainingpoints / npoints
+
+    def losskwargs(self, shard, regweights, datascale=None):
+        return dict(
+            shard=self.saltobj.normalizeshard(shard),
+            regweights=self.regweights if regweights is None else regweights,
+            datascale=self.datascale(shard) if datascale is None else datascale,
+        )
+
+    def trainingloss(self, X, regweights=None):
+        """Full training objective (all training data, priors, regularization)."""
+        return float(self.lossfunction(
+            X, usesecondary=self.usesecondary,
+            **self.losskwargs(self.trainingshards, regweights, datascale=1.0)))
+
+    def assertnoleakage(self, iFit, shard):
+        """Validation SNe must never enter a primal step."""
+        shards = self.saltobj.shardlist(shard)
+        assert not any(s in self.validationshards for s in shards), \
+            f'Primal step requested on validation shard(s) {shards}'
+        assert not np.any(iFit & self.validationsnparams), \
+            'Primal step would update validation SN parameters'
+
+    def recenter(self, X, stage, regweights=None):
+        """Re-center and decorrelate the training SN population at a stage or epoch boundary."""
+        before = self.trainingloss(X, regweights)
+        X = self.saltobj.constraints.centeranddecorrelatedcolorsandcoords(X)
+        log.info(f'{stage}: re-centered, training loss {before:.6g} -> {self.trainingloss(X, regweights):.6g}')
+        return X
+
+    def resethistory(self):
+        """Losses from different shards are not comparable, so each block starts afresh."""
+        self.losshistory = []
+        self.Xhistory = []
+
+    # ----- stages -----
+
+    def burnin(self, X, regweights=None):
+        """
+        The existing rprop procedure (SN parameters, flux model, all parameters,
+        then colour scatter / error model), on the training shards only and
+        leaving validation-SN parameters untouched.
+        """
+        sp = self.saltobj
+        kwargs = self.losskwargs(self.trainingshards, regweights, datascale=1.0)
+        notval = ~self.validationsnparams
+        X = jnp.array(X)
+        rates = self.initializelearningrates(X)
+        if not np.isinf(X[sp.iclscat_0]).all():
+            X = X.at[sp.iclscat_0].set(-np.inf)
+
+        log.info('Burn-in: fitting sn parameters of training SNe')
+        snpars = reduce(lambda x, y: x | np.isin(np.arange(sp.npar), y),
+                        [sp.icoordinates, sp.ix0, sp.ic], False)
+        self.resethistory()
+        self.assertnoleakage(snpars & notval, self.trainingshards)
+        X, loss, rates = self.optimizeparams(X, snpars & notval, rates, niter=self.burninmaxiter, usesecondary=False, **kwargs)
+        X = self.recenter(X, 'Burn-in sn parameters', regweights)
+        rates = self.initializelearningrates(X)
+
+        log.info('Burn-in: fitting flux model')
+        fitparams = sp.iModelParam & notval
+        self.resethistory()
+        X, loss, rates = self.optimizeparams(X, fitparams, rates, niter=self.burninmaxiter, usesecondary=False, **kwargs)
+
+        log.info('Burn-in: fitting all parameters')
+        fitparams = ~np.isin(np.arange(sp.npar), sp.iclscat) & notval
+        self.resethistory()
+        X, loss, rates = self.optimizeparams(X, fitparams, rates, niter=self.gradientmaxiter, usesecondary=self.usesecondary, **kwargs)
+        X = self.recenter(X, 'Burn-in all parameters', regweights)
+
+        log.info('Burn-in: fitting colour scatter (error model is frozen afterwards)')
+        X = X.at[sp.iclscat[-1]].set(-4)
+        fitparams = ~sp.iModelParam
+        fitparams = fitparams | np.isin(np.arange(sp.npar), sp.ic) | np.isin(np.arange(sp.npar), sp.iCL)
+        fitparams &= notval
+        self.resethistory()
+        X, loss, rates = self.optimizeparams(X, fitparams, rates, niter=self.gradientmaxiter, usesecondary=self.usesecondary, **kwargs)
+        X = self.recenter(X, 'Burn-in colour scatter', regweights)
+        return X
+
+    def profilesnparameters(self, X, shard, regweights=None, niter=None):
+        """
+        Fit the SN parameters (x0, coordinates, colour, spectral recalibration)
+        of the SNe in ``shard`` with the model held fixed.
+        """
+        sp = self.saltobj
+        shards = sp.shardlist(shard)
+        iFit = reduce(np.logical_or, [sp.shardsnparams[s] for s in shards]) & ~self.ifixedparams
+        isvalidation = any(s in self.validationshards for s in shards)
+        if not isvalidation:
+            self.assertnoleakage(iFit, shard)
+        rates = self.initializelearningrates(X)
+        self.resethistory()
+        # No per-iteration re-centering (recenterduringfit is False); the
+        # training population is re-centered at the end of each epoch
+        X, loss, _ = self.optimizeparams(
+            X, iFit, rates, niter=self.shardprofileiters if niter is None else niter,
+            usesecondary=self.usesecondary, **self.losskwargs(shard, regweights, datascale=1.0))
+        return X
+
+    def modelblock(self, X, shard, regweights=None, rates=None, niter=None):
+        """``shardblockiters`` iterations on the model-only parameters using one shard's data."""
+        sp = self.saltobj
+        iFit = sp.imodelonly & ~self.ifixedparams
+        self.assertnoleakage(iFit, shard)
+        if rates is None:
+            rates = self.initializelearningrates(X)
+        self.resethistory()
+        X, loss, rates = self.optimizeparams(
+            X, iFit, rates, niter=self.shardblockiters if niter is None else niter,
+            usesecondary=self.usesecondary, **self.losskwargs(shard, regweights))
+        return X, loss, rates
+
+    def refit(self, X, regweights=None, niter=None):
+        """
+        Refit the flux model and the training-SN parameters on all training
+        data together, with the error model frozen (the burn-in's "all
+        parameters" stage without the error model), then re-center.
+        Validation-SN parameters are left untouched.
+        """
+        sp = self.saltobj
+        iFit = sp.iModelParam & ~self.validationsnparams & ~self.ifixedparams
+        self.assertnoleakage(iFit, self.trainingshards)
+        X = jnp.array(X)
+        self.resethistory()
+        X, loss, _ = self.optimizeparams(
+            X, iFit, self.initializelearningrates(X),
+            niter=self.gradientmaxiter if niter is None else niter,
+            usesecondary=self.usesecondary,
+            **self.losskwargs(self.trainingshards, regweights, datascale=1.0))
+        return self.recenter(X, 'Refit', regweights)
+
+    def shardedfit(self, X, regweights=None, maxepochs=None):
+        """Epochs of (profile shard SN parameters, model block) over the training shards."""
+        sp = self.saltobj
+        maxepochs = self.shardmaxepochs if maxepochs is None else maxepochs
+        X = jnp.array(X)
+        previousloss = self.trainingloss(X, regweights)
+        log.info(f'Sharded fit: initial training loss {previousloss:.6g}')
+        # Epochs on single shards need not lower the full training loss, so
+        # keep the best state seen (as optimizeparams does within a stage)
+        Xbest, lossbest, epochbest = X, previousloss, None
+        for epoch in range(maxepochs):
+            order = list(self.trainingshards)
+            if self.shardorder == 'shuffle':
+                order = [order[i] for i in self.rng.permutation(len(order))]
+            for s in order:
+                X = self.profilesnparameters(X, s, regweights)
+                # Learning rates are re-initialized at every shard switch
+                X, _, _ = self.modelblock(X, s, regweights)
+            # Losses are compared after re-centering, so the convergence
+            # test sees the state the next epoch starts from
+            X = sp.constraints.centeranddecorrelatedcolorsandcoords(X)
+            loss = self.trainingloss(X, regweights)
+            change = previousloss - loss
+            # Relative, so the tolerance does not depend on the size of the
+            # sample (the loss scales with the number of data points)
+            relchange = abs(change) / max(abs(previousloss), np.finfo(float).tiny)
+            self.epochhistory.append((epoch, loss))
+            log.info(f'Sharded fit: epoch {epoch} training loss {loss:.6g} '
+                     f'(change {change:.3g}, relative {relchange:.2g})')
+            if not np.isfinite(loss):
+                log.error(f'Sharded fit: non-finite training loss at epoch {epoch}; '
+                          'stopping and keeping the best earlier state')
+                break
+            if loss < lossbest:
+                Xbest, lossbest, epochbest = X, loss, epoch
+            if relchange < self.shardconvergencetolerance:
+                log.info('Sharded fit converged')
+                break
+            previousloss = loss
+        else:
+            log.info(f'Sharded fit: reached shardmaxepochs={maxepochs} without converging')
+        where = 'the starting point' if epochbest is None else f'epoch {epochbest}'
+        log.info(f'Sharded fit: returning {where}, training loss {lossbest:.6g}')
+        return Xbest
+
+    def optimize(self, initvals, regweights=None):
+        X = self.burnin(initvals, regweights)
+        X = self.shardedfit(X, regweights)
+        return X

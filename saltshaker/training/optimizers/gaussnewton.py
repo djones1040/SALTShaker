@@ -240,7 +240,7 @@ class gaussnewton(salttrainingoptimizer):
         return parser
     
     
-    def optimize(self,guess,usesns=None):
+    def optimize(self,guess,shard=None):
         lastResid = 1e20
         log.info('Initializing')
         start=datetime.now()
@@ -263,7 +263,7 @@ class gaussnewton(salttrainingoptimizer):
                     X,self.fitOptions[fit][1],{},fit=fit,doPriors=False,
                     doSpecResids=  (fit=='x0'),allowjacupdate=False)
         else:
-            chi2_init=(self.modelobj.lsqwrap(X,cacheduncertainties ,usesns=usesns)**2).sum()
+            chi2_init=(self.modelobj.lsqwrap(X,cacheduncertainties ,shard=shard)**2).sum()
         
         log.info(f'starting loop; {self.gaussnewton_maxiter} iterations')
         chi2results=self.modelobj.getChi2Contributions(X)
@@ -290,7 +290,7 @@ class gaussnewton(salttrainingoptimizer):
                     if name.lower()=='photometric':
                         photochi2perdof=chi2component/dof
 
-                X,chi2,converged = self.robust_process_fit(X,cacheduncertainties,chi2_init,superloop,usesns=usesns)
+                X,chi2,converged = self.robust_process_fit(X,cacheduncertainties,chi2_init,superloop,shard=shard)
                 if chi2_init-chi2 < -1.e-6:
                     log.warning("MESSAGE WARNING chi2 has increased")
                 elif np.abs(chi2_init-chi2) < self.chi2_diff_cutoff:
@@ -511,9 +511,9 @@ class gaussnewton(salttrainingoptimizer):
         return stepsizes
         
     
-    def robust_process_fit(self,X_init,uncertainties,chi2_init,niter,usesns=None):
+    def robust_process_fit(self,X_init,uncertainties,chi2_init,niter,shard=None):
 
-        Xprop,chi2prop,chi2 = self.process_fit(X_init,self.fitOptions['all'][1],uncertainties,fit='all',usesns=usesns)
+        Xprop,chi2prop,chi2 = self.process_fit(X_init,self.fitOptions['all'][1],uncertainties,fit='all',shard=shard)
         if (chi2prop<chi2_init):
             return Xprop,chi2prop, False
         else:
@@ -534,7 +534,7 @@ class gaussnewton(salttrainingoptimizer):
     
        
 
-    def jacobipreconditioning(self,varyingParams,guess,uncertainties,dopriors=True,dospecresids=True,usesns=None):
+    def jacobipreconditioning(self,varyingParams,guess,uncertainties,dopriors=True,dospecresids=True,shard=None):
         #Simple diagonal preconditioning matrix designed to make the jacobian better conditioned. Seems to do well enough! If output is showing significant condition number in J, consider improving this
         chunksize=self.preconditioningchunksize
         
@@ -546,7 +546,7 @@ class gaussnewton(salttrainingoptimizer):
         else: 
             paddedtargets=targets
         numchunks=(paddedtargets.size//chunksize)
-        staticargs=(dopriors,dospecresids,usesns)
+        staticargs=(dopriors,dospecresids,shard)
         if staticargs in self.cachedpreconevalfuns: 
             preconevalfun= self.cachedpreconevalfuns[staticargs]
             
@@ -603,11 +603,11 @@ class gaussnewton(salttrainingoptimizer):
         numresids=jax.eval_shape(lambda x: self.modelobj.lsqwrap(x,*args[1:],**kwargs) ,args[0]).shape[0]
         return self.modelobj.lsqwrap(*args,**kwargs,diff='vjp',jit=False)(jax.random.normal(key,shape=[numresids]))
 
-    def vectorizedstochasticbinormpreconditioning(self,includepars,guess,uncertainties,dopriors=True,dospecresids=True,usesns=None,maxiter=None):
+    def vectorizedstochasticbinormpreconditioning(self,includepars,guess,uncertainties,dopriors=True,dospecresids=True,shard=None,maxiter=None):
         if includepars.dtype==bool: includepars=np.where(includepars)[0]
 
-        staticargs=(dopriors,dospecresids,usesns)
-        jshape= jax.eval_shape(lambda x: self.modelobj.lsqwrap(x,uncertainties,dopriors,dospecresids,usesns) ,guess).shape[0],includepars.size
+        staticargs=(dopriors,dospecresids,shard)
+        jshape= jax.eval_shape(lambda x: self.modelobj.lsqwrap(x,uncertainties,dopriors,dospecresids,shard) ,guess).shape[0],includepars.size
 
         if staticargs in self.randomvjpevalfuns: 
             preconevalfun= self.randomvjpevalfuns[staticargs]

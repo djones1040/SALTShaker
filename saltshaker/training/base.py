@@ -486,6 +486,48 @@ class TrainSALTBase:
             type=str,
             help="Choice of optimizer to use (default=%(default)s)",
         )
+        # Sharding of the training sample (see saltshaker/util/sharding.py)
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
+            "nshards",
+            type=int,
+            default=1,
+            help="Number of fixed shards the SNe are divided into; 1 disables sharding (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
+            "nvalidationshards",
+            type=int,
+            default=0,
+            help="Number of shards held out as validation data (never trained on during regularization tuning) (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
+            "regtuningsplitseed",
+            type=int,
+            default=0,
+            help="Seed for the shard assignment (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
+            "validationfold",
+            type=int,
+            default=0,
+            help="Cross-validation fold, i.e. which shards are held out: fold k holds out the nvalidationshards "
+            "shards before those of fold k-1, fold 0 the last ones (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
+            "shardstrata",
+            type=str,
+            default="survey,specrichness",
+            help="Comma separated strata for the shard assignment, from survey, specrichness, redshift (default=%(default)s)",
+        )
         successful = successful & wrapaddingargument(
             config,
             "trainparams",

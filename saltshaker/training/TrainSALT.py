@@ -1326,7 +1326,10 @@ class TrainSALT(TrainSALTBase):
 
             # do the fitting
             x_modelpars = saltfitter.optimize( x_modelpars)
-            
+            # Optimizers that retrain on a different data split (regtuning)
+            # provide the SALTResids matching the returned parameters
+            saltresids = getattr(saltfitter, "finalsaltresids", saltresids)
+
         Xfinal= saltresids.constraints.enforcefinaldefinitions(x_modelpars,saltresids.SALTModel(x_modelpars))
         if self.options.errors_from_hessianapprox: 
             sigma=saltresids.estimateparametererrorsfromhessian(Xfinal)
