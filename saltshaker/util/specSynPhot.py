@@ -75,7 +75,7 @@ def getScaleForSN(spectrum,photdata,kcordict,survey,colorcut=0.1):
 
         filttrans = kcordict[survey][flt]['filttrans']
         pbspl = np.interp(spectrum['wavelength'],filtwave,filttrans)
-        denom = np.trapz(pbspl,spectrum['wavelength'])
+        denom = trapz(pbspl,spectrum['wavelength'])
 
         pbspl = np.interp(spectrum['wavelength'],filtwave,filttrans)
         pbspl *= spectrum['wavelength']
@@ -154,7 +154,7 @@ def getColorsForSN(spectrum,photdata,kcordict,survey,colorcut=0.1):
         filtwave=kcordict[survey][flt]['filtwave']
         filttrans = kcordict[survey][flt]['filttrans']
         pbspl = np.interp(spectrum['wavelength'],filtwave,filttrans)
-        denom = np.trapz(pbspl,spectrum['wavelength'])
+        denom = trapz(pbspl,spectrum['wavelength'])
 
         pbspl = np.interp(spectrum['wavelength'],filtwave,filttrans)
         pbspl *= spectrum['wavelength']
