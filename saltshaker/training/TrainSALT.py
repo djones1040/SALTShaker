@@ -39,6 +39,7 @@ from __future__ import print_function
 import argparse
 import configparser
 import numpy as np
+from scipy.integrate import trapezoid
 import sys
 import multiprocessing
 import pickle
@@ -176,7 +177,7 @@ def _RatioToSatisfyDefinitions(phase, wave, kcordict, components):
     pbspl = np.interp(wave, filtwave, filttrans, left=0, right=0)
 
     pbspl *= wave
-    denom = np.trapz(pbspl, wave)
+    denom = trapezoid(pbspl, wave)
     pbspl /= denom * HC_ERG_AA
     kcordict["default"]["Bpbspl"] = pbspl
 
@@ -466,7 +467,7 @@ class TrainSALT(TrainSALTBase):
 
         # Bases for the host-mass correction come from the template initialization, or from
         # the output being resumed, where the correction parameters were fit with them
-        masscorrphasebasis, masscorrwavebasis, masscorrsubspace = None, None, None
+        masscorrphasebasis, masscorrwavebasis, masscorrsubspace, masscorrreferences = None, None, None, None
         if self.options.masscorrection_rank:
             components = [m0knots.reshape(n_phaseknots, n_waveknots), m1knots.reshape(n_phaseknots, n_waveknots)]
             masscorrphasebasis, masscorrwavebasis = masscorrectionbases(
@@ -479,10 +480,9 @@ class TrainSALT(TrainSALTBase):
             bbandpeak = bbandpeakfunctional(self.kcordict, phaseknotloc, waveknotloc, self.options.bsorder, wave)
             # M0 as the initial guess sets it, with no zero or negative coefficients
             m0start = np.where(components[0] > 0, components[0], 1e-4)
-            masscorrsubspace = masscorrectionsubspace(
-                masscorrphasebasis, masscorrwavebasis,
-                masscorrectionreferences(m0start, components[1], bbandpeak, _SALT2COLORLAW,
-                                         waveknotloc, self.options.bsorder))
+            masscorrreferences = np.array(masscorrectionreferences(
+                m0start, components[1], bbandpeak, _SALT2COLORLAW, waveknotloc, self.options.bsorder))
+            masscorrsubspace = masscorrectionsubspace(masscorrphasebasis, masscorrwavebasis, masscorrreferences)
             if self.options.resume_from_outputdir and path.exists(
                     path.join(self.options.resume_from_outputdir, MASSCORRECTIONFILE)):
                 saved = readmasscorrection(self.options.resume_from_outputdir)[0]
@@ -519,9 +519,14 @@ class TrainSALT(TrainSALTBase):
         if self.options.host_component:
             parlist = np.append(parlist, ["mhost"] * n_params_per_component)
         if self.options.masscorrection_rank:
-            nmasscorr = (len(self.options.masscorrection_knots) - 1) * masscorrsubspace.shape[1]
+            # With trained bases the conditions are a projection, so each knot has rank**2 coordinates
+            nmasscorr = (len(self.options.masscorrection_knots) - 1) * (
+                self.options.masscorrection_rank**2 if self.options.masscorrection_trainablebases
+                else masscorrsubspace.shape[1])
             for i in range(self.options.n_components):
                 parlist = np.append(parlist, [f"masscorr{i}"] * nmasscorr)
+            if self.options.masscorrection_trainablebases:
+                parlist = np.append(parlist, ["masscorrbasis"] * (masscorrphasebasis.size + masscorrwavebasis.size))
         if self.options.n_colorpars:
             parlist = np.append(
                 parlist,
@@ -624,6 +629,7 @@ class TrainSALT(TrainSALTBase):
             masscorrphasebasis=masscorrphasebasis,
             masscorrwavebasis=masscorrwavebasis,
             masscorrsubspace=masscorrsubspace,
+            masscorrreferences=masscorrreferences,
         )
         # initial guesses
         n_params = parlist.size
@@ -935,6 +941,12 @@ class TrainSALT(TrainSALTBase):
                         f"Could not initializing parameter {key} from previous training"
                     )
                     pass
+
+        if self.options.masscorrection_rank and self.options.masscorrection_trainablebases and not guess[
+                parlist == "masscorrbasis"].any():
+            # Trained bases start from the fixed ones, orthonormal
+            guess[parlist == "masscorrbasis"] = np.concatenate([
+                (masscorrphasebasis / np.linalg.norm(masscorrphasebasis[:, 0])).ravel(), masscorrwavebasis.ravel()])
 
         return guess, modelconfiguration
 

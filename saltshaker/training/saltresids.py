@@ -34,7 +34,8 @@ from saltshaker.training import colorlaw
 from saltshaker.training.priors import SALTPriors, __priors__, __nongaussianpriors__
 from saltshaker.training.constraints import SALTconstraints
 from saltshaker.training.masscorrection import (
-    masscorrection, masscorrectionresult, populationmassdistribution, sampleknotweights)
+    masscorrection, masscorrectionresult, masscorrectionsubspace, populationmassdistribution,
+    sampleknotweights, trainedmassbases)
 
 from saltshaker.config.configparsing import *
 
@@ -119,8 +120,8 @@ interactive = sys.stdout.isatty()
 saltconfiguration = namedtuple(
     "saltconfiguration",
     ["parlist", "phaseknotloc", "waveknotloc", "errphaseknotloc", "errwaveknotloc",
-     "masscorrphasebasis", "masscorrwavebasis", "masscorrsubspace"],
-    defaults=(None, None, None),
+     "masscorrphasebasis", "masscorrwavebasis", "masscorrsubspace", "masscorrreferences"],
+    defaults=(None, None, None, None),
 )
 
 salttrainingresult = namedtuple(
@@ -383,6 +384,14 @@ class SALTResids:
                      f"{sum(np.isfinite(self.datadict[sn].hostlogmass) for sn in snids)} of {len(snids)} SNe have masses")
         else:
             self.massknotweights = None
+        if self.masscorrection_trainablebases and not self.masscorrection_rank:
+            raise ValueError("masscorrection_trainablebases needs masscorrection_rank > 0")
+        if self.imasscorrbasis.size:
+            # The phase basis's column norm is the initial M0's, also for bases saved by a training
+            self.masscorrconstants = (np.asarray(self.masscorrreferences),
+                                      float(np.linalg.norm(self.masscorrphasebasis[:, 0])))
+        else:
+            self.masscorrconstants = (self.masscorrphasebasis, self.masscorrwavebasis, self.masscorrsubspace)
 
         # ===== Phase/wavelength grid setup =====
         # Internal grids for model evaluation (higher resolution)
@@ -444,7 +453,7 @@ class SALTResids:
                 )
                 self.bbandpbspl *= self.wave[self.bbandoverlap]
                 self.bbandpbspl /= (
-                    np.trapz(self.bbandpbspl, self.wave[self.bbandoverlap]) * HC_ERG_AA
+                    trapz(self.bbandpbspl, self.wave[self.bbandoverlap]) * HC_ERG_AA
                 )
                 self.stdmag[survey]["B"] = synphot(
                     self.kcordict[survey]["primarywave"],
@@ -518,7 +527,7 @@ class SALTResids:
         pbspl = np.interp(self.wave, filtwave, filttrans, left=0, right=0)
 
         pbspl *= self.wave
-        denom = np.trapz(pbspl, self.wave)
+        denom = trapz(pbspl, self.wave)
         pbspl /= denom * HC_ERG_AA
         self.kcordict["default"]["Bpbspl"] = pbspl
         self.kcordict["default"]["dwave"] = self.wave[1] - self.wave[0]
@@ -530,7 +539,7 @@ class SALTResids:
         pbspl = np.interp(self.wave, filtwave, filttrans, left=0, right=0)
 
         pbspl *= self.wave
-        denom = np.trapz(pbspl, self.wave)
+        denom = trapz(pbspl, self.wave)
         pbspl /= denom * HC_ERG_AA
         self.kcordict["default"]["Vpbspl"] = pbspl
 
@@ -1287,6 +1296,14 @@ class SALTResids:
             default="8.5,9.5,10.5,11.5",
             help="log10 host stellar masses at which the mass correction is defined (default=%(default)s)",
         )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "masscorrection_trainablebases",
+            type=boolean_string,
+            default=False,
+            help="if set, train the mass correction's phase and wavelength bases with the model (default=%(default)s)",
+        )
 
         successful = successful & wrapaddingargument(
             config,
@@ -1524,6 +1541,8 @@ class SALTResids:
             [np.where(self.parlist == f"masscorr{i}")[0] for i in range(self.n_components)],
             dtype=int,
         )
+        # The correction's phase and wavelength bases, when they are trained
+        self.imasscorrbasis = np.where(self.parlist == "masscorrbasis")[0]
         self.iclscat_0, self.iclscat_poly = np.array([], dtype="int"), np.array(
             [], dtype="int"
         )
@@ -2168,21 +2187,33 @@ class SALTResids:
             masscorrection=None if self.massknotweights is None else masscorrectionresult(
                 knots=np.array(self.masscorrection_knots),
                 population=np.array(self.masspopulation),
-                phasebasis=self.masscorrphasebasis,
-                wavebasis=self.masscorrwavebasis,
-                subspace=self.masscorrsubspace,
+                **self.masscorrectionbasesforoutput(Xfinal),
                 surfaces=self.massknotsurfaces(
                     Xfinal, evaluatePhase=self.phaseout, evaluateWave=self.waveout),
             ),
         )
 
+    def masscorrbasesat(self, x):
+        """The host-mass correction's phase basis, wavelength basis and subspace or projector at parameters x."""
+        if self.imasscorrbasis.size:
+            return trainedmassbases(x[self.imasscorrbasis], *self.masscorrconstants)
+        return self.masscorrconstants
+
+    def masscorrectionbasesforoutput(self, x):
+        """Bases and subspace of the host-mass correction at parameters x, as masscorrectionresult fields."""
+        phasebasis, wavebasis, subspace = (np.asarray(b) for b in self.masscorrbasesat(x))
+        if self.imasscorrbasis.size:
+            # The orthonormal subspace that the projector keeps
+            subspace = masscorrectionsubspace(phasebasis, wavebasis, self.masscorrreferences)
+        return dict(phasebasis=phasebasis, wavebasis=wavebasis, subspace=subspace)
+
     def massknotsurfaces(self, x, evaluatePhase=None, evaluateWave=None):
         """Flux surfaces of the model components at each host-mass knot, shape (n_knots, n_components, n_phase, n_wave)"""
         surfaces = []
+        bases = self.masscorrbasesat(x)
         for weights in np.eye(len(self.masscorrection_knots)) - self.meanmassknotweights:
             xknot = np.array(x, dtype=float)
-            delta = np.asarray(masscorrection(weights, xknot[self.imasscorr], self.masscorrphasebasis,
-                                              self.masscorrwavebasis, self.masscorrsubspace))
+            delta = np.asarray(masscorrection(weights, xknot[self.imasscorr], *bases))
             for i in range(self.n_components):
                 xknot[self.icomponents[i]] += delta[i]
             surfaces.append(self.SALTModel(xknot, evaluatePhase, evaluateWave))
@@ -2560,9 +2591,9 @@ class SALTResids:
         """
         surfaces = [x[self.icomponents]]
         if self.imasscorr.size:
+            bases = self.masscorrbasesat(x)
             for weights in np.eye(len(self.masscorrection_knots)) - self.meanmassknotweights:
-                surfaces.append(masscorrection(weights, x[self.imasscorr], self.masscorrphasebasis,
-                                               self.masscorrwavebasis, self.masscorrsubspace))
+                surfaces.append(masscorrection(weights, x[self.imasscorr], *bases))
         return surfaces
 
     def dyadicRegularization(self, x, neff):

@@ -12,6 +12,10 @@ and no component along M1 or along the color law times M0. These conditions use 
 reference surfaces and apply to every component, so linear transformations of the
 components keep them.
 
+U and V are either fixed at the leading singular vectors of the initial M0 and M1, or
+trained with the rest of the model (masscorrection_trainablebases), in which case the
+conditions become a projection computed from the current bases.
+
 The model is linear in the knot weights, so the component surfaces at the knots, written
 to MASSCORRECTIONFILE with the training output, give the model at any host mass.
 """
@@ -23,6 +27,7 @@ from collections import namedtuple
 
 import numpy as np
 from jax import numpy as jnp
+from jax.scipy import linalg as jlinalg
 from scipy.optimize import minimize
 from scipy.stats import norm
 
@@ -180,6 +185,42 @@ def masscorrectionsubspace(phasebasis, wavebasis, references):
     return rows[len(references):].T
 
 
+def trainedmassbases(basispars, references, scale):
+    """
+    Phase and wavelength bases from their trainable parameters, and the projector onto the
+    correction matrices that meet the conditions in those bases.
+
+    The parameters are orthonormalized, the phase basis then scaled by ``scale`` (the norm of
+    the initial M0, as in ``masscorrectionbases``), so scaling or shearing them has no effect
+    and the correction coordinates keep the scale they have with fixed bases.
+
+    Parameters
+    ----------
+    basispars : array, shape (rank * (n_phase + n_wave),)
+        The phase basis, shape (n_phase, rank), then the wavelength basis, shape
+        (rank, n_wave), flattened.
+    references : array, shape (n_references, n_phase, n_wave)
+        From ``masscorrectionreferences``.
+    scale : float
+
+    Returns
+    -------
+    phasebasis, wavebasis, projector : arrays, the last of shape (rank**2, rank**2)
+        The bases and subspace arguments of ``masscorrection``.
+    """
+    nphase, nwave = references.shape[1:]
+    rank = basispars.size // (nphase + nwave)
+    phase = basispars[: nphase * rank].reshape(nphase, rank)
+    wave = basispars[nphase * rank:].reshape(rank, nwave)
+    # Gram-Schmidt through a Cholesky factor, differentiable where the bases start orthonormal
+    phase = scale * jlinalg.solve_triangular(jnp.linalg.cholesky(phase.T @ phase), phase.T, lower=True).T
+    wave = jlinalg.solve_triangular(jnp.linalg.cholesky(wave @ wave.T), wave, lower=True)
+    conditions = jnp.einsum("pr,ipw,sw->irs", phase, references, wave).reshape(len(references), -1)
+    conditions = conditions / jnp.linalg.norm(conditions, axis=1, keepdims=True)
+    projector = jnp.eye(rank**2) - conditions.T @ jnp.linalg.solve(conditions @ conditions.T, conditions)
+    return phase, wave, projector
+
+
 def masscorrection(weights, masscorr, phasebasis, wavebasis, subspace):
     """
     Coefficient corrections for one supernova, shape (n_components, n_phase * n_wave).
@@ -193,8 +234,8 @@ def masscorrection(weights, masscorr, phasebasis, wavebasis, subspace):
         first, flattened in (knot, coordinate) order. The first knot's coordinates are zero:
         training takes weights relative to the sample average, so only differences between
         knots affect the model.
-    phasebasis, wavebasis : arrays from ``masscorrectionbases``
-    subspace : array from ``masscorrectionsubspace``
+    phasebasis, wavebasis : arrays from ``masscorrectionbases`` or ``trainedmassbases``
+    subspace : array from ``masscorrectionsubspace``, or the projector from ``trainedmassbases``
     """
     rank = phasebasis.shape[1]
     perknot = masscorr.reshape(masscorr.shape[0], weights.size - 1, subspace.shape[1])

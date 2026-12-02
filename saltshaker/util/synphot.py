@@ -14,6 +14,7 @@ synflux
     Compute synthetic flux from spectrum and filter throughput.
 """
 import numpy as np
+from scipy.integrate import trapezoid
 from sncosmo.constants import HC_ERG_AA
 import logging
 log=logging.getLogger(__name__)
@@ -156,6 +157,6 @@ def synflux(x,spc,pb=None,plot=False,oplot=False,allowneg=False,pbx=[],pby=[]):
 	if (pbphot): pbspl *= x[g]
 
 
-	res = np.trapz(pbspl*spc[g]/HC_ERG_AA,x[g])/np.trapz(pbspl,x[g])
+	res = trapezoid(pbspl*spc[g]/HC_ERG_AA,x[g])/trapezoid(pbspl,x[g])
 
 	return(res)

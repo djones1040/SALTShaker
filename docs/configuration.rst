@@ -741,6 +741,15 @@ Model Components
      - float list
      - log10(M*/Msun) values at which the host-mass correction is defined; it is
        constant beyond the end knots. Default: 8.5,9.5,10.5,11.5.
+   * - ``masscorrection_trainablebases``
+     - bool
+     - Train the host-mass correction's phase and wavelength bases U and V with the
+       rest of the model, starting from the singular vectors of the initial M0 and M1.
+       The model orthonormalizes them, so the coordinates keep their scale, and projects each
+       knot's rank x rank matrix onto the matrices that meet the conditions in the
+       current bases, so each knot has rank x rank parameters per component. The
+       written ``salt3_masscorrection.npz`` holds the trained bases and the subspace
+       they keep. Default: False.
 
 
 [priors] - Prior Constraints

@@ -38,6 +38,7 @@ from scipy import sparse as scisparse
 from saltshaker.util.bsplinebasis import bsplinebasis, tensorproductnonzeros
 from saltshaker.util.sparseutils import bcoofromdense, bcoofromnonzeros
 import numpy as np
+from scipy.integrate import trapezoid
 
 from jax import numpy as jnp
 import jax
@@ -49,7 +50,7 @@ from jax.tree_util import register_pytree_node_class
 from functools import partial
 from saltshaker.util.jaxoptions import jaxoptions, sparsejaxoptions
 from saltshaker.util.specrecal import specrecalbasis
-from saltshaker.training.masscorrection import masscorrection
+from saltshaker.training.masscorrection import masscorrection, trainedmassbases
 
 import extinction
 import warnings
@@ -70,8 +71,10 @@ _SCALE_FACTOR = 1e-12
 def setmasscorrection(dataobj, sn, residsobj):
     """Attach the host-mass correction's parameter indices, bases and the SN's mass-knot weights."""
     dataobj.imasscorr = residsobj.imasscorr
-    # A tuple, so batching does not mistake the bases' leading axes for the batch axis
-    dataobj.masscorrbases = (residsobj.masscorrphasebasis, residsobj.masscorrwavebasis, residsobj.masscorrsubspace)
+    dataobj.imasscorrbasis = residsobj.imasscorrbasis
+    # A tuple, so batching does not mistake the bases' leading axes for the batch axis: the
+    # fixed bases, or what trainedmassbases needs besides the basis parameters
+    dataobj.masscorrbases = residsobj.masscorrconstants
     dataobj.massweights = (np.zeros(0) if residsobj.massknotweights is None
                            else residsobj.massknotweights[sn.snid])
 
@@ -82,8 +85,11 @@ def correctedcomponents(dataobj, pars):
         return dataobj._expand_tt_components(pars.components)
     if pars.masscorr.size == 0:
         return pars.components
+    bases = dataobj.masscorrbases
+    if pars.masscorrbasis.size:
+        bases = trainedmassbases(pars.masscorrbasis, *bases)
     return jnp.asarray(pars.components).at[: pars.masscorr.shape[0]].add(
-        masscorrection(dataobj.massweights, pars.masscorr, *dataobj.masscorrbases))
+        masscorrection(dataobj.massweights, pars.masscorr, *bases))
 
 
 def _expand_tt_components_impl(components, tt_core_sizes, host_logmass, tt_mass_knots):
@@ -276,6 +282,8 @@ class SALTparameters:
         Model correlation surface coefficients.
     masscorr : ndarray
         Host-mass correction coefficients for each component (see masscorrection.py).
+    masscorrbasis : ndarray
+        The host-mass correction's phase and wavelength bases, when they are trained.
     """
 
     __slots__ = [
@@ -283,6 +291,7 @@ class SALTparameters:
         "coordinates",
         "components",
         "masscorr",
+        "masscorrbasis",
         "c",
         "CL",
         "modelcorrs",
@@ -548,6 +557,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         "icoordinates",
         "icomponents",
         "imasscorr",
+        "imasscorrbasis",
         "imodelcorrs",
         "imodelerrs",
         "iclscat",
@@ -664,7 +674,7 @@ class modeledtraininglightcurve(modeledtrainingdata):
         # Multiply by wavelength (photon counting) and normalize
         # Division by HC_ERG_AA converts from energy to photon flux
         pbspl *= sn.obswave[waveidxs]
-        denom = np.trapz(pbspl, sn.obswave[waveidxs])
+        denom = trapezoid(pbspl, sn.obswave[waveidxs])
         pbspl /= denom * HC_ERG_AA
 
         # Store filter effective wavelength (observer and rest frame), in float64: the filter
@@ -1152,6 +1162,7 @@ class modeledtrainingspectrum(modeledtrainingdata):
         "ispcrcl",
         "icomponents",
         "imasscorr",
+        "imasscorrbasis",
         "icoordinates",
         "ipad",
         "iCL",
