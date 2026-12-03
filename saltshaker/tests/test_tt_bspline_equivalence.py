@@ -348,5 +348,43 @@ class TestTTBsplineModelFluxEquivalence(unittest.TestCase):
                         f"Rank-{rank} flux error too large: {flux_rel_err:.4f}")
 
 
+class TestJaxBisplevMatchesScipy(unittest.TestCase):
+    """jax_bisplev must reproduce scipy's bisplev, including at and beyond the knot range's ends."""
+
+    def setUp(self):
+        rng = np.random.RandomState(7)
+        k = 3
+        # Clamped knots like the model's: the phase range ends a knot spacing short of the grid's end
+        phase = np.arange(-20, 49.01, 3.0)
+        wave = np.r_[np.arange(2000, 11000, 69.3), 11000.0]
+        self.tx = np.r_[[phase[0]] * k, phase, [phase[-1]] * k]
+        self.ty = np.r_[[wave[0]] * k, wave, [wave[-1]] * k]
+        self.c = rng.randn((len(self.tx) - k - 1) * (len(self.ty) - k - 1))
+        self.k = k
+
+    def check(self, phase, wave, **kwargs):
+        from saltshaker.util.jax_bspline import jax_bisplev
+        tck = (self.tx, self.ty, self.c, self.k, self.k)
+        expected = np.atleast_2d(bisplev(phase, wave, tck, **kwargs)).reshape(len(phase), len(wave))
+        np.testing.assert_allclose(jax_bisplev(phase, wave, tck, **kwargs), expected,
+                                   rtol=1e-12, atol=1e-12 * np.abs(expected).max())
+
+    def test_interior(self):
+        self.check(np.linspace(-19, 48, 30), np.linspace(2100, 10900, 200))
+
+    def test_knot_range_ends(self):
+        self.check(np.array([-20.0, 49.0]), np.array([2000.0, 11000.0]))
+
+    def test_outside_knot_range(self):
+        """bisplev clamps points outside the knots, such as the grid's last phase."""
+        self.check(np.array([-25.0, 50.0, 55.0]), np.array([1900.0, 5000.0, 11100.0]))
+
+    def test_derivatives_at_ends(self):
+        phase = np.array([-20.0, 0.0, 49.0, 50.0])
+        wave = np.array([2000.0, 6000.0, 11000.0])
+        self.check(phase, wave, dx=1)
+        self.check(phase, wave, dy=1)
+
+
 if __name__ == '__main__':
     unittest.main()

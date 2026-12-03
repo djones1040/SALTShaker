@@ -23,11 +23,33 @@ import logging
 log = logging.getLogger(__name__)
 
 
-def _bspline_basis_1d_all(x, knots, order):
+def _knot_intervals(x, knots, order):
+    """Clamp x to a spline's domain and find the knot interval holding each point.
+
+    Follows FITPACK, as used by scipy.interpolate.bisplev: points are clamped to
+    the domain [t_order, t_{m-order-1}], so points outside it take the value at
+    its nearest end, and the domain's right end belongs to the last interval
+    rather than to the zero-width intervals between repeated end knots.
+
+    Returns
+    -------
+    x : array (n,)
+        Clamped points.
+    interval : array of int (n,)
+        Index l of the interval [t_l, t_{l+1}) holding each point.
+    """
+    m = len(knots)
+    x = np.clip(x, knots[order], knots[m - order - 1])
+    interval = np.searchsorted(knots, x, side='right') - 1
+    return x, np.clip(interval, order, m - order - 2)
+
+
+def _bspline_basis_1d_all(x, knots, order, domain_order=None):
     """Compute all 1D B-spline basis functions at points x.
 
     Uses the triangular recursion table (Cox-de Boor), computing all
-    basis functions simultaneously rather than one at a time.
+    basis functions simultaneously rather than one at a time. Points
+    outside the spline's domain are clamped to it, as scipy's bisplev does.
 
     Parameters
     ----------
@@ -37,6 +59,9 @@ def _bspline_basis_1d_all(x, knots, order):
         Knot vector (with repeated endpoints for clamped splines).
     order : int
         B-spline order (degree).
+    domain_order : int, optional
+        Degree of the spline whose domain x is clamped to, when the basis of a
+        lower degree is needed for its derivatives. Defaults to order.
 
     Returns
     -------
@@ -47,12 +72,10 @@ def _bspline_basis_1d_all(x, knots, order):
     n_pts = len(x)
 
     # Order 0: indicator functions on knot intervals
+    x, interval = _knot_intervals(np.asarray(x, dtype=float), knots,
+                                  order if domain_order is None else domain_order)
     B = np.zeros((n_pts, n_basis + order))
-    for i in range(n_basis + order):
-        B[:, i] = np.where((x >= knots[i]) & (x < knots[i + 1]), 1.0, 0.0)
-
-    # Fix right boundary: last knot interval should be closed on the right
-    B[x == knots[-1], n_basis + order - 1] = 1.0
+    B[np.arange(n_pts), interval] = 1.0
 
     # Recursion: order 1, 2, ..., up to target order
     for p in range(1, order + 1):
@@ -248,8 +271,8 @@ def _bspline_basis_deriv_1d_all(x, knots, order):
     if order == 0:
         return np.zeros((len(x), len(knots) - 1))
 
-    # Get basis functions of order-1
-    B_lower = _bspline_basis_1d_all(x, knots, order - 1)
+    # Get basis functions of order-1, on the domain of the order spline
+    B_lower = _bspline_basis_1d_all(x, knots, order - 1, domain_order=order)
     n_basis = len(knots) - order - 1
     n_basis_lower = len(knots) - order
 
