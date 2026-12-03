@@ -73,6 +73,8 @@ from saltshaker.util.specSynPhot import getScaleForSN
 from saltshaker.util.specrecal import SpecRecal, specrecalbasis
 from saltshaker.util.synphot import synphot
 from saltshaker.util.example_data_utils import download_dir
+from saltshaker.util.jaxoptions import release_memory
+import jax
 
 from saltshaker.initfiles import init_rootdir
 from saltshaker.initfiles import init_rootdir as salt2dir
@@ -1376,7 +1378,11 @@ class TrainSALT(TrainSALTBase):
 
             # do the fitting
             x_modelpars = saltfitter.optimize( x_modelpars)
-            
+
+        # The functions compiled for the optimizer are not used again, and their
+        # executables would otherwise stay in memory while the output is computed
+        jax.clear_caches()
+        release_memory()
         Xfinal= saltresids.constraints.enforcefinaldefinitions(x_modelpars,saltresids.SALTModel(x_modelpars))
         if self.options.errors_from_hessianapprox: 
             sigma=saltresids.estimateparametererrorsfromhessian(Xfinal)
@@ -1388,6 +1394,9 @@ class TrainSALT(TrainSALTBase):
             trainingresult.snparams[k]["t0"] = datadict[k].tpk_guess
 
         log.info("Final loglike")
+        # Compiling the full likelihood needs the memory held by earlier steps' executables
+        jax.clear_caches()
+        release_memory()
         log.info(saltresids.maxlikefit(trainingresult.params_raw))
         # log.info('Final photometric loglike'); log.info(saltresids.maxlikefit(trainingresult.params_raw,dospec=False))
 
