@@ -40,7 +40,8 @@ from saltshaker.util.sparseutils import bcoofromdense
 
 from inspect import signature
 
-from scipy.interpolate import splprep, splev, bisplev, bisplrep, interp1d, interp2d, RegularGridInterpolator, RectBivariateSpline
+from scipy.interpolate import splprep, splev, bisplrep, interp1d, interp2d, RegularGridInterpolator, RectBivariateSpline
+from saltshaker.util.jax_bspline import jax_bisplev as bisplev
 from sncosmo.salt2utils import SALT2ColorLaw
 from scipy.special import factorial
 import logging
@@ -173,12 +174,18 @@ class SALTPriors:
             
         self.isbounded=np.where(~np.isinf(widths))[0]
         self.parameterbounds= lower[self.isbounded],upper[self.isbounded],widths[self.isbounded]
-     
+
+        # TT support: store whether we need to expand TT params to B-spline space
+        self._use_tt = getattr(self, 'surface_type', 'bspline') == 'tt'
+        if self._use_tt:
+            self._tt_core_sizes = getattr(self, 'tt_core_sizes', None)
+        # B-spline coefficients per component, which TT parameters expand to
+        n_bs = getattr(self, 'n_bspline_coeffs', self.im0.size)
         passbandColorExp = self.kcordict['default']['Bpbspl']
         intmult = (self.wave[1]-self.wave[0])*self.fluxfactor['default']['B']
         # B-band weights per basis function: zero unless phase 0 is in its support,
         # and integrated only over wavelengths strictly inside its support
-        phaseind, waveind = np.divmod(np.arange(self.im0.size), self.waveknotloc.size-self.bsorder-1)
+        phaseind, waveind = np.divmod(np.arange(n_bs), self.waveknotloc.size-self.bsorder-1)
         atpeak = (self.phaseknotloc[phaseind] <= 0) & (0 <= self.phaseknotloc[phaseind+self.bsorder+1])
         inbounds = ((self.wave[:, np.newaxis] > self.waveknotloc[waveind])
                     & (self.wave[:, np.newaxis] < self.waveknotloc[waveind+self.bsorder+1]))
@@ -194,7 +201,7 @@ class SALTPriors:
 
         thinning=4
         jacobian = tensorbsplinebasis(self.phase[:2], self.wave[::thinning], self.phaseknotloc,
-                                      self.waveknotloc, self.bsorder).reshape(-1, self.im0.size)
+                                      self.waveknotloc, self.bsorder).reshape(-1, n_bs)
         self.__initialphasepcderiv__=bcoofromdense(jacobian)
         
         
@@ -316,10 +323,32 @@ class SALTPriors:
         if c.size!=xhost.size: return np.array([])
         return robustcorrelation(xhost,c)/width
 
+    def _expand_m0(self, x):
+        """Get M0 coefficients in B-spline space (expanding from TT if needed)."""
+        params = x[self.im0]
+        if self._use_tt and self._tt_core_sizes is not None:
+            from jax import numpy as jnp
+            from saltshaker.training.tt_surfaces import jax_params_to_tt_cores
+            sizes = self._tt_core_sizes[0]
+            core_p, core_w, _ = jax_params_to_tt_cores(params, sizes)
+            return (core_p @ core_w).ravel()
+        return params
+
+    def _expand_m1(self, x):
+        """Get M1 coefficients in B-spline space (expanding from TT if needed)."""
+        params = x[self.im1]
+        if self._use_tt and self._tt_core_sizes is not None:
+            from jax import numpy as jnp
+            from saltshaker.training.tt_surfaces import jax_params_to_tt_cores
+            sizes = self._tt_core_sizes[1] if len(self._tt_core_sizes) > 1 else self._tt_core_sizes[0]
+            core_p, core_w, _ = jax_params_to_tt_cores(params, sizes)
+            return (core_p @ core_w).ravel()
+        return params
+
     @prior
     def peakprior(self,width,x):
         """ At t=0, minimize time derivative of B-band lightcurve"""
-        return self.__peakpriorderiv__ @ x[self.im0] /(self.bstdflux*width)
+        return self.__peakpriorderiv__ @ self._expand_m0(x) /(self.bstdflux*width)
 
     @nongaussianprior
     def galacticcolorprior(self,width,x):
@@ -331,16 +360,21 @@ class SALTPriors:
     @prior
     def m0prior(self,width,x):
         """Prior on the magnitude of the M0 component at t=0"""
-        return (self.__maximumlightpcderiv__ @ x[self.im0] -self.bstdflux)/ (self.bstdflux* width)
+        return (self.__maximumlightpcderiv__ @ self._expand_m0(x) -self.bstdflux)/ (self.bstdflux* width)
 
     @prior
     def m1prior(self,width,x):
         """M1 should have zero flux at t=0 in the B band"""        
-        return self.__maximumlightpcderiv__ @ x[self.im1] / (self.bstdflux* width)
+        return self.__maximumlightpcderiv__ @ self._expand_m1(x) / (self.bstdflux* width)
 
     @prior
     def hostpeakprior(self,width,x):
         """host component should have zero flux at t=0 in the B band.  Not sure if needed"""
+        if self._use_tt and self._tt_core_sizes is not None:
+            from saltshaker.training.tt_surfaces import jax_params_to_tt_cores
+            sizes = self._tt_core_sizes[-1]
+            core_p, core_w, _ = jax_params_to_tt_cores(x[self.imhost], sizes)
+            return self.__maximumlightpcderiv__ @ (core_p @ core_w).ravel() / (self.bstdflux* width)
         return self.__maximumlightpcderiv__ @ x[self.imhost] / (self.bstdflux* width)
 
     def masscorrperknot(self,x):
@@ -405,12 +439,13 @@ class SALTPriors:
     @prior
     def m0endalllam(self,width,x):
         """Prior such that at early times there is no flux"""
-        return self.__initialphasepcderiv__ @ x[self.im0]/width
+        return self.__initialphasepcderiv__ @ self._expand_m0(x)/width
 
     @prior
     def m1endalllam(self,width,x):
         """Prior such that at early times there is no flux"""
-        return self.__initialphasepcderiv__ @ x[self.im1]/width
+        return self.__initialphasepcderiv__ @ self._expand_m1(x)/width
+
     @nongaussianprior
     def surverrfloorprior(self,width,x):
         """Prior on survey-specific error floors, with a gamma distribution to enforce positivity"""

@@ -320,6 +320,14 @@ class TrainSALTBase:
         successful = successful & wrapaddingargument(
             config,
             "iodata",
+            "n_precompute_workers",
+            type=int,
+            default=1,
+            help="""number of threads for parallel filter precomputation (1=serial, default=%(default)s)""",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "iodata",
             "keeponlyspec",
             type=boolean_string,
             help="""if set, only train on SNe with spectra (default=%(default)s)""",
