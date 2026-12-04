@@ -568,6 +568,12 @@ Regularization
    * - ``neffmax``
      - float
      - Above this N_eff, regularization is turned off. Default: 0.1.
+   * - ``neff_errorcalc``
+     - float
+     - N_eff used for regularization in poorly sampled regions (N_eff below
+       ``neffmax``) when computing model uncertainties (``errors_from_hessianapprox``,
+       ``errors_from_jackknife``). Well-sampled regions stay unregularized, as in
+       training. Larger values weaken the regularization. Default: 10.
 
 Spectral Processing
 ^^^^^^^^^^^^^^^^^^^

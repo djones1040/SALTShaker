@@ -1038,6 +1038,16 @@ class SALTResids:
             type=float,
             help="Threshold for spectral coverage at which regularization will be turned off (default=%(default)s)",
         )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainingparams",
+            "neff_errorcalc",
+            type=float,
+            default=10,
+            help="N_eff used for regularization in poorly-sampled regions (N_eff < neffmax) when computing model "
+            "uncertainties; well-sampled regions stay unregularized as in training. Larger values weaken "
+            "the regularization (default=%(default)s)",
+        )
 
         # training model parameters
         successful = successful & wrapaddingargument(
@@ -2377,10 +2387,11 @@ class SALTResids:
             )
 
         self.neff = np.clip(self.neff, self.nefffloor, None).flatten()
-        self.suppressedneff = np.select(
-            [self.neff >= self.neffmax, self.neff < self.neffmax],
-            [np.tile(10, self.neff.shape), np.tile(10, self.neff.shape)],
-        )  # [self.neff,np.tile(10,self.neff.shape)])
+        # Regularization used when estimating model uncertainties: keep it off where the
+        # data are good (neff=inf, as in training), and use a flat, weaker strength elsewhere
+        self.suppressedneff = np.where(
+            self.neff >= self.neffmax, self.neff, self.neff_errorcalc
+        )
 
     def plotEffectivePoints(self, phases=None, output=None):
         """
