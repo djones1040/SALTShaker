@@ -1339,7 +1339,13 @@ class TrainSALT(TrainSALTBase):
             x_modelpars = saltfitter.optimize( x_modelpars)
             
         Xfinal= saltresids.constraints.enforcefinaldefinitions(x_modelpars,saltresids.SALTModel(x_modelpars))
-        if self.options.errors_from_hessianapprox: 
+        if self.options.errors_from_jackknife:
+            if self.options.errors_from_hessianapprox:
+                log.warning("errors_from_jackknife and errors_from_hessianapprox are both set; using the jackknife")
+            sigma=saltresids.estimateparametererrorsfromjackknife(Xfinal)
+            if self.options.write_large_outputs:
+                np.save(path.join(self.options.outputdir,'parametercovariance.npy'), sigma)
+        elif self.options.errors_from_hessianapprox: 
             sigma=saltresids.estimateparametererrorsfromhessian(Xfinal)
             if self.options.write_large_outputs:
                 np.save(path.join(self.options.outputdir,'parametercovariance.npy'), sigma)

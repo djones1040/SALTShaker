@@ -325,6 +325,15 @@ Error Estimation
    * - ``errors_from_hessianapprox``
      - bool
      - Get model surface errors from approximate Hessian matrix. Default: False.
+   * - ``errors_from_jackknife``
+     - bool
+     - Get model surface errors from a leave-one-SN-out jackknife. Each SN's
+       x0, x1, c and spectral recalibration are profiled out, and the change in
+       the model when that SN is removed is computed from the linearized fit,
+       without refitting. Unlike ``errors_from_hessianapprox``, this reflects
+       SN-to-SN variation not captured by the error model, at about the same
+       cost. Regularization is set by ``neff_errorcalc``. Takes precedence over
+       ``errors_from_hessianapprox``. Default: False.
    * - ``errors_from_bootstrap``
      - bool
      - Get model surface errors from bootstrap resampling. Default: False.
@@ -568,6 +577,12 @@ Regularization
    * - ``neffmax``
      - float
      - Above this N_eff, regularization is turned off. Default: 0.1.
+   * - ``neff_errorcalc``
+     - float
+     - N_eff used for regularization in poorly sampled regions (N_eff below
+       ``neffmax``) when computing model uncertainties (``errors_from_hessianapprox``,
+       ``errors_from_jackknife``). Well-sampled regions stay unregularized, as in
+       training. Larger values weaken the regularization. Default: 10.
 
 Spectral Processing
 ^^^^^^^^^^^^^^^^^^^
