@@ -510,6 +510,15 @@ class TrainSALTBase:
         successful = successful & wrapaddingargument(
             config,
             "trainparams",
+            "errors_from_jackknife",
+            type=boolean_string,
+            default=False,
+            help="if set, get model surface errors from a leave-one-SN-out jackknife of the linearized fit; "
+            "takes precedence over errors_from_hessianapprox (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "trainparams",
             "errors_from_bootstrap",
             type=boolean_string,
             help="if set, get model surface errors from bootstrapping (default=%(default)s)",

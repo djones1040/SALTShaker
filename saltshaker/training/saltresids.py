@@ -33,6 +33,7 @@ from saltshaker.training import colorlaw
 
 from saltshaker.training.priors import SALTPriors, __priors__, __nongaussianpriors__
 from saltshaker.training.constraints import SALTconstraints
+from saltshaker.training.jackknife import jackknifeparametershifts, jackknifecovariance
 from saltshaker.training.masscorrection import (
     masscorrection, masscorrectionresult, masscorrectionsubspace, populationmassdistribution,
     sampleknotweights, trainedmassbases)
@@ -1862,26 +1863,12 @@ class SALTResids:
         """Approximate Hessian by jacobian times own transpose to determine uncertainties in flux surfaces"""
         log.info("determining M0/M1 errors by approximated Hessian")
 
+        varyingParams = self.errorcalcmodelparams()
         if hessian is None:
-            varyingParams = reduce(
-                lambda x, y: x | np.isin(np.arange(self.npar), y),
-                [self.icomponents, self.iCLNoGal, self.imhost],
-                False,
-            )
-
             logging.debug(
                 "Allowing parameters {np.unique(self.parlist[varyingParams])} in calculation of inverse Hessian"
             )
-            X = jnp.array(X)
-            lsqwrap_partial = lambda x: self.lsqwrap(
-                X.at[varyingParams].set(x),
-                self.calculatecachedvals(X, target="variances"),
-                suppressregularization=True,
-                dospecresids=self.dospec,
-            )
-            jvp = wrapjvpmultipleargs(lsqwrap_partial, [0])
-            jac = sparsejac(lsqwrap_partial, jvp, [0], True)(X[varyingParams])
-            #         np.save(path.join(self.outputdir,'jac.npy'), jac)
+            jac, _ = self.errorcalcjacobian(X, varyingParams)
 
             hessian = (jac.T @ jac).toarray()
 
@@ -1905,6 +1892,181 @@ class SALTResids:
 
         sigmafull = np.zeros((self.npar, self.npar))
         sigmafull[np.outer(varyingParams, varyingParams)] = sigma.flatten()
+        return sigmafull
+
+    def errorcalcmodelparams(self):
+        """Boolean mask of the model parameters whose uncertainties are propagated to the model surfaces."""
+        return reduce(
+            lambda x, y: x | np.isin(np.arange(self.npar), y),
+            [self.icomponents, self.iCLNoGal, self.imhost],
+            False,
+        )
+
+    def errorcalcjacobian(self, X, varyingParams):
+        """
+        Sparse Jacobian and residuals used to estimate model uncertainties.
+
+        Residuals are from lsqwrap with suppressregularization=True, so the
+        regularization uses suppressedneff (see neff_errorcalc).
+
+        Parameters
+        ----------
+        X : ndarray
+            Best-fit parameters.
+        varyingParams : ndarray of bool
+            Parameters to differentiate with respect to; the Jacobian's columns
+            follow their order in X.
+
+        Returns
+        -------
+        jac : scipy.sparse.csc_matrix
+        residuals : ndarray
+        """
+        X = jnp.array(X)
+        uncertainties = self.calculatecachedvals(X, target="variances")
+        lsqwrap_partial = lambda x: self.lsqwrap(
+            X.at[varyingParams].set(x),
+            uncertainties,
+            suppressregularization=True,
+            dospecresids=self.dospec,
+        )
+        jvp = wrapjvpmultipleargs(lsqwrap_partial, [0])
+        jac = sparsejac(lsqwrap_partial, jvp, [0], True)(X[varyingParams])
+        return jac, np.asarray(lsqwrap_partial(X[varyingParams]))
+
+    def datarowowners(self):
+        """
+        Index (in self.datadict order) of the SN each photometric and spectroscopic
+        residual from lsqwrap belongs to, in lsqwrap's order, padding included.
+        """
+        snindex = {snid: i for i, snid in enumerate(self.datadict)}
+        owner = {}
+        for snid, sn in self.datadict.items():
+            for obs in list(sn.photdata.values()) + list(sn.specdata.values()):
+                owner[id(obs)] = snindex[snid]
+
+        def rowsfor(alldata):
+            # Same grouping and order as batching.batchdatabysize
+            batches = {}
+            for obs in alldata:
+                batches.setdefault(len(obs), []).append(owner[id(obs)])
+            return [np.repeat(owners, size) for size, owners in batches.items()]
+
+        rows = rowsfor(self.allphotdata)
+        if self.dospec:
+            rows += rowsfor(self.allspecdata)
+        return np.concatenate(rows).astype(int) if rows else np.zeros(0, dtype=int)
+
+    def snparameterindices(self):
+        """For each SN in self.datadict, the indices of its own fitted parameters (x0, x1, c, spectral recalibration)."""
+        nameindex = {}
+        for i, name in enumerate(self.parlist):
+            nameindex.setdefault(name, []).append(i)
+        fixed = np.zeros(self.npar, dtype=bool)
+        for name in str(getattr(self, "fixedparams", "") or "").replace(" ", "").split(","):
+            if name and hasattr(self, "i" + name):
+                fixed[np.asarray(getattr(self, "i" + name), dtype=int).flatten()] = True
+        indices = []
+        for snid, sn in self.datadict.items():
+            names = [f"x{i}_{snid}" for i in range(self.n_components)] + [
+                f"c{i}_{snid}" for i in range(len(self.n_colorpars))
+            ]
+            for k in sn.specdata:
+                names += [f"specx0_{snid}_{k}", f"specrecal_{snid}_{k}"]
+            idx = np.unique(np.concatenate([nameindex.get(n, []) for n in names] + [[]])).astype(int)
+            indices.append(idx[~fixed[idx]])
+        return indices
+
+    def estimateparametererrorsfromjackknife(self, X, maxleverage=0.99):
+        """
+        Model-parameter covariance from a leave-one-SN-out jackknife.
+
+        Each SN's x0, x1, c and spectral recalibration are profiled out, and the
+        change in the model parameters when that SN is removed is computed from
+        the linearized fit (see saltshaker.training.jackknife), without
+        refitting. The covariance is the jackknife covariance of those shifts.
+        Regularization is as in estimateparametererrorsfromhessian
+        (suppressedneff, see neff_errorcalc).
+
+        Parameters
+        ----------
+        X : ndarray
+            Best-fit parameters.
+        maxleverage : float, optional
+            Clip for the eigenvalues of each SN's leverage matrix.
+
+        Returns
+        -------
+        ndarray
+            Parameter covariance, shape (npar, npar), nonzero only for the model
+            parameters in errorcalcmodelparams().
+        """
+        log.info("determining M0/M1 errors by leave-one-SN-out jackknife")
+        modelparams = self.errorcalcmodelparams()
+        snparams = self.snparameterindices()
+        varying = modelparams.copy()
+        for idx in snparams:
+            varying[idx] = True
+
+        jac, resids = self.errorcalcjacobian(X, varying)
+        jac = scisparse.csr_matrix(jac)
+        nrows = jac.shape[0]
+
+        # Positions of parameters among the Jacobian's columns
+        colpos = np.full(self.npar, -1)
+        colpos[varying] = np.arange(varying.sum())
+        modelcols = colpos[modelparams]
+        groupcols = [colpos[idx] for idx in snparams]
+        colowner = np.full(jac.shape[1], -1)
+        for i, cols in enumerate(groupcols):
+            colowner[cols] = i
+
+        # Which SNs' parameters each row depends on
+        jacsn = jac[:, np.concatenate(groupcols)].tocsr()
+        jacsn.eliminate_zeros()
+        nzowner = colowner[np.concatenate(groupcols)][jacsn.indices]
+        rowlengths = np.diff(jacsn.indptr)
+        hasnz = rowlengths > 0
+        minowner = np.full(nrows, -1)
+        maxowner = np.full(nrows, -1)
+        starts = jacsn.indptr[:-1][hasnz]
+        minowner[hasnz] = np.minimum.reduceat(nzowner, starts)
+        maxowner[hasnz] = np.maximum.reduceat(nzowner, starts)
+
+        rowowner = np.where(hasnz & (minowner == maxowner), minowner, -1)
+        datarows = self.datarowowners()
+        ndata = datarows.size
+        mismatch = hasnz[:ndata] & ((minowner[:ndata] != datarows) | (maxowner[:ndata] != datarows))
+        if mismatch.any():
+            raise RuntimeError(
+                f"{mismatch.sum()} data residuals depend on parameters of a different SN than expected"
+            )
+        rowowner[:ndata] = datarows
+        couplingrows = np.where(hasnz & (minowner != maxowner))[0]
+
+        order = np.argsort(rowowner, kind="stable")
+        bounds = np.searchsorted(rowowner[order], np.arange(len(snparams) + 1))
+        grouprows = [order[bounds[i] : bounds[i + 1]] for i in range(len(snparams))]
+
+        log.info(
+            f"Jackknife over {len(snparams)} SNe, {modelcols.size} model parameters, "
+            f"{couplingrows.size} rows coupling SNe"
+        )
+        shifts, heff, influence, nclipped = jackknifeparametershifts(
+            jac, resids, modelcols, groupcols, grouprows, couplingrows, maxleverage
+        )
+        if nclipped:
+            log.warning(
+                f"{nclipped} leverage eigenvalues clipped at {maxleverage}: some model directions "
+                "are constrained almost entirely by a single SN"
+            )
+        snids = list(self.datadict)
+        for i in np.argsort(influence)[::-1][:5]:
+            log.info(f"Jackknife influence of SN {snids[i]}: {influence[i]:.3g}")
+        self.jackknifeinfluence = dict(zip(snids, influence))
+
+        sigmafull = np.zeros((self.npar, self.npar))
+        sigmafull[np.ix_(modelparams, modelparams)] = jackknifecovariance(shifts)
         return sigmafull
 
     def computeuncertaintiesfromparametererrors(self, X, sigma, smoothingfactor=150):
