@@ -112,7 +112,9 @@ class SALTconstraints:
 
     @constraint
     def centeranddecorrelatedcolorsandcoords(self,guess):
-        idxs=np.concatenate([self.ic[:1,:],self.icoordinates])
+        # Training SNe only: the gauge of the model is set by the training
+        # population, and held-out validation SNe are never moved by it
+        idxs=np.concatenate([self.ic_pop[:1,:],self.icoordinates_pop])
         coordinates=guess[idxs]
         from jax.scipy import linalg as jlin
         from functools import reduce

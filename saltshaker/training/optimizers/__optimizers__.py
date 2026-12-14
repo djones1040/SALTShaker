@@ -56,4 +56,4 @@ def getoptimizer(name):
     """ Takes as input a string, returns a registered valid `salttrainingoptimizer` class"""
     return __registry__[name]
     
-from . import gaussnewton,gradientdescent
+from . import gaussnewton,gradientdescent,regtuning
