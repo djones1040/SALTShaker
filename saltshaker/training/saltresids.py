@@ -52,13 +52,13 @@ from scipy.special import factorial
 from scipy.interpolate import (
     splprep,
     splev,
-    bisplev,
     bisplrep,
     interp1d,
     interp2d,
     RegularGridInterpolator,
     RectBivariateSpline,
 )
+from saltshaker.util.jax_bspline import jax_bisplev as bisplev
 from saltshaker.util.bsplinebasis import bsplinebasis, tensorbsplinebasis, tensorproductnonzeros
 from saltshaker.util.sparseutils import bcoofromnonzeros
 from scipy.integrate import trapezoid as trapz
@@ -353,6 +353,16 @@ class SALTResids:
         # Pre-compute parameter index arrays for efficient slicing
         self.set_param_indices()
 
+        # TT surface setup (only when surface_type='tt')
+        # Strategy: TT stores fewer parameters in the flat vector, but all
+        # B-spline basis evaluation uses the expanded coefficient matrix.
+        # The optimizer updates TT parameters; we convert to/from B-spline
+        # coefficients at the boundary.
+        if getattr(self, 'surface_type', 'bspline') == 'tt':
+            if self.masscorrection_rank:
+                raise NotImplementedError("the host-mass correction cannot be combined with surface_type = tt")
+            self._setup_tt_surfaces()
+
         # Each SN's interpolation weights on the host-mass knots of the mass correction
         if self.masscorrection_rank:
             if self.host_component:
@@ -579,7 +589,9 @@ class SALTResids:
         nregwave = self.waveRegularizationPoints.size
         regularizationDerivs = []
         for dx, dy in [(0, 0), (1, 0), (0, 1), (1, 1)]:
-            if self.bsorder == 0:
+            # TT surfaces: regularization is applied directly to TT cores, not via
+            # B-spline basis derivatives, so these contribute zero
+            if self.bsorder == 0 or getattr(self, 'surface_type', 'bspline') == 'tt':
                 values, indices = np.zeros(0), np.zeros((0, 3), dtype=int)
             else:
                 values, indices = tensorproductnonzeros(
@@ -704,18 +716,39 @@ class SALTResids:
             iterable = list(self.datadict.items())
             # Shuffle it so that tqdm's estimates are hopefully more accurate
             random.shuffle(iterable)
-            if sys.stdout.isatty() or in_ipynb:
-                iterable = tqdm(iterable, smoothing=0.1)
-            self.datadict = {
-                snid: (
-                    sn
-                    if isinstance(sn, SALTfitcacheSN)
-                    else SALTfitcacheSN(
-                        sn, self, self.kcordict, photpadding, specpadding
+            n_workers = getattr(self, 'n_precompute_workers', 1)
+            if n_workers > 1:
+                log.info(f'Using {n_workers} threads for parallel precomputation')
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+
+                def _precompute_sn(snid_sn):
+                    snid, sn = snid_sn
+                    if isinstance(sn, SALTfitcacheSN):
+                        return snid, sn
+                    return snid, SALTfitcacheSN(sn, self, self.kcordict, photpadding, specpadding)
+                results = {}
+                with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                    futures = {executor.submit(_precompute_sn, item): item[0] for item in iterable}
+                    completed = as_completed(futures)
+                    if sys.stdout.isatty() or in_ipynb:
+                        completed = tqdm(completed, total=len(futures), smoothing=.1)
+                    for future in completed:
+                        snid, sn = future.result()
+                        results[snid] = sn
+                self.datadict = results
+            else:
+                if sys.stdout.isatty() or in_ipynb:
+                    iterable = tqdm(iterable, smoothing=0.1)
+                self.datadict = {
+                    snid: (
+                        sn
+                        if isinstance(sn, SALTfitcacheSN)
+                        else SALTfitcacheSN(
+                            sn, self, self.kcordict, photpadding, specpadding
+                        )
                     )
-                )
-                for snid, sn in iterable
-            }
+                    for snid, sn in iterable
+                }
             log.info("Batching data")
             self.allphotdata = sum(
                 [[x.photdata[lc] for lc in x.photdata] for x in self.datadict.values()],
@@ -1201,6 +1234,38 @@ class SALTResids:
         successful = successful & wrapaddingargument(
             config,
             "modelparams",
+            "surface_type",
+            type=str,
+            default="bspline",
+            help="surface parameterization: bspline (default) or tt (Tensor Train) (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "tt_rank",
+            type=int,
+            default=5,
+            help="TT decomposition rank when surface_type=tt (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "tt_mass_bins",
+            type=int,
+            default=0,
+            help="number of host mass grid points for TT mass dimension; 0=no mass axis (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
+            "tt_mass_range",
+            nargs=2,
+            type=float,
+            help="log10(M*/Msun) range for TT mass axis (default=%(default)s)",
+        )
+        successful = successful & wrapaddingargument(
+            config,
+            "modelparams",
             "splineknotspacingmethod",
             type=str,
             default="",
@@ -1352,20 +1417,25 @@ class SALTResids:
         self.im1 = np.where(self.parlist == "m1")[0]
         self.imhost = np.where(self.parlist == "mhost")[0]
 
-        wavemin = []
-        for i in range(self.im0.size):
-            wavemin += [
-                self.waveknotloc[
-                    [
-                        i % (self.waveknotloc.size - self.bsorder - 1),
-                        i % (self.waveknotloc.size - self.bsorder - 1)
-                        + self.bsorder
-                        + 1,
-                    ]
-                ][0]
-            ]
-        self.im0new = np.where(self.parlist == "m0")[0][np.array(wavemin) > 8500]
-        self.im1new = np.where(self.parlist == "m1")[0][np.array(wavemin) > 8500]
+        if getattr(self, 'surface_type', 'bspline') == 'tt':
+            # TT params don't map 1:1 to wavelength bins
+            self.im0new = np.array([], dtype=int)
+            self.im1new = np.array([], dtype=int)
+        else:
+            wavemin = []
+            for i in range(self.im0.size):
+                wavemin += [
+                    self.waveknotloc[
+                        [
+                            i % (self.waveknotloc.size - self.bsorder - 1),
+                            i % (self.waveknotloc.size - self.bsorder - 1)
+                            + self.bsorder
+                            + 1,
+                        ]
+                    ][0]
+                ]
+            self.im0new = np.where(self.parlist == "m0")[0][np.array(wavemin) > 8500]
+            self.im1new = np.where(self.parlist == "m1")[0][np.array(wavemin) > 8500]
 
         self.ix0 = np.array(
             [
@@ -1851,6 +1921,8 @@ class SALTResids:
     def estimateparametererrorsfromhessian(self, X, hessian=None):
         """Approximate Hessian by jacobian times own transpose to determine uncertainties in flux surfaces"""
         log.info("determining M0/M1 errors by approximated Hessian")
+        import gc; gc.collect()
+        jax.clear_caches()
 
         if hessian is None:
             varyingParams = reduce(
@@ -1874,6 +1946,7 @@ class SALTResids:
             #         np.save(path.join(self.outputdir,'jac.npy'), jac)
 
             hessian = (jac.T @ jac).toarray()
+            del jac
 
             maxval = np.max(np.abs(jnp.nan_to_num(hessian, nan=0, posinf=0, neginf=0)))
             hessian = jnp.nan_to_num(hessian, nan=0, posinf=maxval, neginf=-maxval)
@@ -1966,14 +2039,14 @@ class SALTResids:
                     [
                         self.phaseout.size,
                         min(self.waveout.size - chunkindex, chunksize),
-                        self.im0.size,
+                        getattr(self, 'n_bspline_coeffs', self.im0.size),
                     ]
                 )
             else:
                 spline_derivs = tensorbsplinebasis(
                     self.phaseout, self.waveout[chunkindex : chunkindex + chunksize],
                     self.phaseknotloc, self.waveknotloc, self.bsorder)
-            spline2d = scisparse.csr_matrix(spline_derivs.reshape(-1, self.im0.size))
+            spline2d = scisparse.csr_matrix(spline_derivs.reshape(-1, getattr(self, 'n_bspline_coeffs', self.im0.size)))
 
             # Smooth things a bit, since this is supposed to be for broadband photometry
             if smoothingfactor > 0:
@@ -2051,6 +2124,12 @@ class SALTResids:
         )
 
         if parametercovariance is None:
+            dataerrs, datacovs = None, None
+        elif getattr(self, 'surface_type', 'bspline') == 'tt':
+            # TT mode: uncertainty propagation from TT cores to flux surfaces
+            # requires the Jacobian of the TT expansion, which is not yet
+            # implemented. Skip for now — Hessian covariance is still saved.
+            log.warning("Skipping flux surface uncertainty propagation for TT mode (not yet implemented)")
             dataerrs, datacovs = None, None
         else:
             dataerrs, datacovs = self.computeuncertaintiesfromparametererrors(
@@ -2140,13 +2219,75 @@ class SALTResids:
             surfaces.append(self.SALTModel(xknot, evaluatePhase, evaluateWave))
         return np.array(surfaces)
 
+    def _setup_tt_surfaces(self):
+        """Set up TT-specific attributes for surface evaluation.
+
+        Called during __init__ when surface_type='tt'. Computes the
+        phase/wavelength knot centers that the TT cores are defined on,
+        and stores the core shapes for each component.
+
+        Key design: pcderivsparse is still computed over the B-spline basis
+        (n_bspline_coeffs columns). In modelflux(), TT cores are expanded
+        to full B-spline coefficient vectors before multiplying by pcderivsparse.
+        JAX autodiff handles the gradient through the expansion.
+        """
+        from saltshaker.training.tt_surfaces import make_mass_knots
+
+        n_phase = self.phaseknotloc.size - self.bsorder - 1
+        n_wave = self.waveknotloc.size - self.bsorder - 1
+        rank = getattr(self, 'tt_rank', 5)
+
+        # The number of B-spline coefficients per component (used by pcderivsparse)
+        self.n_bspline_coeffs = n_phase * n_wave
+
+        # Centers of B-spline knot intervals — the grid the TT cores live on
+        self.tt_phase_centers = 0.5 * (self.phaseknotloc[:n_phase] +
+                                        self.phaseknotloc[self.bsorder + 1:
+                                                           self.bsorder + 1 + n_phase])
+        self.tt_wave_centers = 0.5 * (self.waveknotloc[:n_wave] +
+                                       self.waveknotloc[self.bsorder + 1:
+                                                         self.bsorder + 1 + n_wave])
+
+        # Mass knots (if mass dimension is enabled)
+        tt_mass_bins = getattr(self, 'tt_mass_bins', 0)
+        tt_mass_range = getattr(self, 'tt_mass_range', [7.0, 12.0])
+        if tt_mass_bins > 0:
+            self.tt_mass_knots = make_mass_knots(tt_mass_bins, tuple(tt_mass_range))
+        else:
+            self.tt_mass_knots = None
+
+        # Core sizes for each component
+        # 2D: core_phase (n_phase, r) + core_wave (r, n_wave)
+        # 3D: + core_mass (r, n_mass, r)
+        self.tt_core_sizes = []
+        for i in range(self.n_components + self.host_component):
+            sizes = {
+                'phase_shape': (n_phase, rank),
+                'wave_shape': (rank, n_wave),
+                'n_phase': n_phase,
+                'n_wave': n_wave,
+            }
+            if tt_mass_bins > 0:
+                sizes['mass_shape'] = (rank, tt_mass_bins, rank)
+            self.tt_core_sizes.append(sizes)
+
     def SALTModel(self, x, evaluatePhase=None, evaluateWave=None):
         """Returns flux surfaces of SALT model"""
         components = []
         for i in range(self.n_components + self.host_component):
             comppars = x[self.icomponents[i]]
 
-            if self.bsorder != 0:
+            if getattr(self, 'surface_type', 'bspline') == 'tt':
+                from saltshaker.training.tt_surfaces import tt_surface_on_grid, params_to_tt_cores
+                core_phase, core_wave, core_mass = params_to_tt_cores(
+                    comppars, self.tt_core_sizes[i])
+                surface = tt_surface_on_grid(
+                    core_phase, core_wave,
+                    self.tt_phase_centers, self.tt_wave_centers,
+                    self.phase if evaluatePhase is None else evaluatePhase,
+                    self.wave if evaluateWave is None else evaluateWave,
+                    bsorder=self.bsorder)
+            elif self.bsorder != 0:
                 surface = bisplev(
                     self.phase if evaluatePhase is None else evaluatePhase,
                     self.wave if evaluateWave is None else evaluateWave,

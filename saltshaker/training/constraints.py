@@ -32,7 +32,8 @@ from saltshaker.util.jaxoptions import jaxoptions
 from saltshaker.util.bsplinebasis import tensorbsplinebasis
 from saltshaker.util.sparseutils import bcoofromdense
 
-from scipy.interpolate import splprep, splev, bisplev, bisplrep, interp1d, interp2d, RegularGridInterpolator, RectBivariateSpline
+from scipy.interpolate import splprep, splev, bisplrep, interp1d, interp2d, RegularGridInterpolator, RectBivariateSpline
+from saltshaker.util.jax_bspline import jax_bisplev as bisplev
 from scipy import stats
 
 from functools import partial, reduce
@@ -148,6 +149,10 @@ class SALTconstraints:
     @constraint
     def fixbbandfluxes(self,guess):
         #set M0 flux to fiducial standard, and the other components to 0 B-band flux
+        if getattr(self, 'surface_type', 'bspline') == 'tt':
+            # TT params can't be directly rescaled as B-spline coefficients.
+            # Skip this constraint — the priors handle the normalization.
+            return guess
 
         bstdflux=(10**((self.m0guess-27.5)/-2.5) )
         bflux= self.__maximumlightpcderiv__ @ guess[self.im0]
@@ -174,10 +179,14 @@ class SALTconstraints:
         
     @constraint
     def fixinitialflux(self,guess):
+        if getattr(self, 'surface_type', 'bspline') == 'tt':
+            return guess
         return guess.at[self.icomponents[:,:(self.waveknotloc.size-self.bsorder) ]].set(0)
-        
+
     @constraint
     def fixinitialderivative(self,guess):
+        if getattr(self, 'surface_type', 'bspline') == 'tt':
+            return guess
         numwavepars=(self.waveknotloc.size-self.bsorder)
         return guess.at[self.icomponents[:,numwavepars:2*numwavepars ]].set(0)
     
@@ -244,6 +253,11 @@ class SALTconstraints:
             
     def onedfinaldefinitions(self,X,components):
         """Ensures that the definitions of M1,M0,x0,x1 are satisfied"""
+        if getattr(self, 'surface_type', 'bspline') == 'tt':
+            # TT params can't be directly rescaled as B-spline coefficients.
+            # Return unmodified — the TT decomposition preserves the
+            # relative structure; absolute normalization is handled by x0.
+            return X
         X=X.copy()
         int1d = interp1d(self.phase,components[0],axis=0,assume_sorted=True)
         m0Bflux = np.sum(self.kcordict['default']['Bpbspl']*int1d([0]), axis=1)*\
